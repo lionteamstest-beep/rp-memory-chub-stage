@@ -13,7 +13,7 @@ config_schema:
       type: string
       title: "RP Memory Server URL"
       description: "Your own HTTPS RP Memory server endpoint, for example https://memory.example.com"
-      default: ""
+      default: "https://rp-memory-chub-bridge.lionteamstest.workers.dev"
     remoteMemoryToken:
       type: string
       format: password
