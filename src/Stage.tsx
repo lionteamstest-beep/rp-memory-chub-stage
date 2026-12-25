@@ -264,7 +264,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
     const character = this.characters[characterId] || {};
     const signature = [character.name, character.personality, character.scenario, character.description].join("|");
-    const remoteStoryId = "chub_story_" + stableHash(this.state.world.name + "|" + signature);
+    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
     const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + (signature || characterId));
     const result = await this.remoteRequest("/api/chub/session/open", {
       externalSessionId: this.state.bridgeSessionId,

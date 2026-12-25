@@ -32,7 +32,7 @@ Do not commit server tokens or other secrets. The Stage iframe cannot connect to
 
 - Canonical local state is stored in Chub `messageState`, so each chat/branch carries its own state snapshot.
 - The Stage intentionally does not copy an entire story state into user-wide storage. That avoids leaking memories, relationships, or world state between unrelated stories.
-- Remote server sessions are separately bound to story and character IDs. Cross-chat continuity is only shared when the same story/character identity is intentionally derived; live Chub branch behavior still requires runtime testing.
+- Remote story identity includes the per-chat `bridgeSessionId` as well as world and character metadata, preventing two separate chats with identical character cards/world names from silently sharing remote memories. Chub branch/fork behavior still requires runtime testing because branch-specific IDs are not yet confirmed from the Stage runtime.
 - User/assistant archive IDs use Chub message identifiers where available so retries are idempotent.
 
 ## Lifecycle
