@@ -36,3 +36,6 @@ config_schema:
 
 github_path: 'https://github.com/lionteamstest-beep/rp-memory-chub-stage'
 
+
+extension_id: 'rp-memory-chub-stage-dca192e34f96'
+
