@@ -1,205 +1,364 @@
-import {ReactElement} from "react";
-import {StageBase, StageResponse, InitialData, Message} from "@chub-ai/stages-ts";
-import {LoadResponse} from "@chub-ai/stages-ts/dist/types/load";
+import { ReactElement } from "react";
+import { StageBase, InitialData, Message, StageResponse } from "@chub-ai/stages-ts";
+import { LoadResponse } from "@chub-ai/stages-ts/dist/types/load";
 
-/***
- The type that this stage persists message-level state in.
- This is primarily for readability, and not enforced.
+type Layer = "core" | "character" | "relationship" | "story" | "semantic" | "episodic" | "world_lore";
+type Effect = { path: string; op: "set" | "increment" | "decrement" | "add" | "remove"; value?: any; reason?: string };
+type Condition = { path?: string; op?: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "in" | "contains" | "exists"; value?: any; all?: Condition[]; any?: Condition[]; not?: Condition };
+type Rule = { id: string; name: string; description?: string; enabled: boolean; priority: number; condition: Condition; effects: Effect[] };
+type Memory = { id: string; layer: Layer; content: string; importance: number; confidence: number; createdAt: string };
+type CharacterState = { level: number; powers: string[]; stats: Record<string, number>; status: string[]; [key: string]: any };
+type RPState = {
+  schemaVersion: 1;
+  world: { name: string; year: number; month: number; day: number; hour: number; minute: number; sunriseHour: number; sunsetHour: number; timeOfDay: string; [key: string]: any };
+  characters: Record<string, CharacterState>;
+  memories: Memory[];
+  rules: Rule[];
+  pendingRules: Rule[];
+  ruleMatches: Record<string, boolean>;
+  events: Array<{ id: string; description: string; createdAt: string }>;
+  bridgeSessionId?: string;
+};
 
- @description This type is saved in the database after each message,
-  which makes it ideal for storing things like positions and statuses,
-  but not for things like history, which is best managed ephemerally
-  in the internal state of the Stage class itself.
- ***/
-type MessageStateType = any;
+type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
+type InitState = { initializedAt: string; worldName: string };
+type ChatState = { note?: string };
+type MessageState = RPState;
 
-/***
- The type of the stage-specific configuration of this stage.
+const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
+const MAX_MEMORIES = 300;
+const MAX_EVENTS = 100;
+const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
 
- @description This is for things you want people to be able to configure,
-  like background color.
- ***/
-type ConfigType = any;
-
-/***
- The type that this stage persists chat initialization state in.
- If there is any 'constant once initialized' static state unique to a chat,
- like procedurally generated terrain that is only created ONCE and ONLY ONCE per chat,
- it belongs here.
- ***/
-type InitStateType = any;
-
-/***
- The type that this stage persists dynamic chat-level state in.
- This is for any state information unique to a chat,
-    that applies to ALL branches and paths such as clearing fog-of-war.
- It is usually unlikely you will need this, and if it is used for message-level
-    data like player health then it will enter an inconsistent state whenever
-    they change branches or jump nodes. Use MessageStateType for that.
- ***/
-type ChatStateType = any;
-
-/***
- A simple example class that implements the interfaces necessary for a Stage.
- If you want to rename it, be sure to modify App.js as well.
- @link https://github.com/CharHubAI/chub-stages-ts/blob/main/src/types/stage.ts
- ***/
-export class Stage extends StageBase<InitStateType, ChatStateType, MessageStateType, ConfigType> {
-
-    /***
-     A very simple example internal state. Can be anything.
-     This is ephemeral in the sense that it isn't persisted to a database,
-     but exists as long as the instance does, i.e., the chat page is open.
-     ***/
-    myInternalState: {[key: string]: any};
-
-    constructor(data: InitialData<InitStateType, ChatStateType, MessageStateType, ConfigType>) {
-        /***
-         This is the first thing called in the stage,
-         to create an instance of it.
-         The definition of InitialData is at @link https://github.com/CharHubAI/chub-stages-ts/blob/main/src/types/initial.ts
-         Character at @link https://github.com/CharHubAI/chub-stages-ts/blob/main/src/types/character.ts
-         User at @link https://github.com/CharHubAI/chub-stages-ts/blob/main/src/types/user.ts
-         ***/
-        super(data);
-        const {
-            characters,         // @type:  { [key: string]: Character }
-            users,                  // @type:  { [key: string]: User}
-            config,                                 //  @type:  ConfigType
-            messageState,                           //  @type:  MessageStateType
-            environment,                     // @type: Environment (which is a string)
-            initState,                             // @type: null | InitStateType
-            chatState                              // @type: null | ChatStateType
-        } = data;
-        this.myInternalState = messageState != null ? messageState : {'someKey': 'someValue'};
-        this.myInternalState['numUsers'] = Object.keys(users).length;
-        this.myInternalState['numChars'] = Object.keys(characters).length;
+function initialState(worldName = "Untitled World"): RPState {
+  return {
+    schemaVersion: 1,
+    world: { name: worldName, year: 1, month: 1, day: 1, hour: 8, minute: 0, sunriseHour: 6, sunsetHour: 18, timeOfDay: "day" },
+    characters: {},
+    memories: [],
+    rules: [],
+    pendingRules: [],
+    ruleMatches: {},
+    events: [],
+    bridgeSessionId: "",
+  };
+}
+function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
+function safePath(path: string): boolean {
+  const parts = String(path || "").split(".");
+  return parts.length >= 2 && parts.length <= 6 && parts.every(p => /^[a-zA-Z0-9_-]+$/.test(p) && !["__proto__", "prototype", "constructor"].includes(p));
+}
+function getPath(object: any, path: string): any {
+  return path.split(".").reduce((v, key) => v == null ? undefined : v[key], object);
+}
+function setPath(object: any, path: string, value: any): void {
+  if (!safePath(path)) throw new Error("Unsafe state path");
+  const parts = path.split(".");
+  let target = object;
+  for (const key of parts.slice(0, -1)) {
+    if (!target[key] || typeof target[key] !== "object" || Array.isArray(target[key])) target[key] = {};
+    target = target[key];
+  }
+  target[parts[parts.length - 1]] = value;
+}
+function matches(condition: Condition, context: any): boolean {
+  if (condition.all) return condition.all.every(item => matches(item, context));
+  if (condition.any) return condition.any.some(item => matches(item, context));
+  if (condition.not) return !matches(condition.not, context);
+  if (!condition.path || !condition.op || !safePath(condition.path)) return false;
+  const actual = getPath(context, condition.path);
+  switch (condition.op) {
+    case "eq": return actual === condition.value;
+    case "neq": return actual !== condition.value;
+    case "gt": return Number(actual) > Number(condition.value);
+    case "gte": return Number(actual) >= Number(condition.value);
+    case "lt": return Number(actual) < Number(condition.value);
+    case "lte": return Number(actual) <= Number(condition.value);
+    case "in": return Array.isArray(condition.value) && condition.value.includes(actual);
+    case "contains": return Array.isArray(actual) ? actual.includes(condition.value) : String(actual ?? "").includes(String(condition.value));
+    case "exists": return condition.value === false ? actual === undefined : actual !== undefined;
+    default: return false;
+  }
+}
+function applyEffects(context: any, effects: Effect[]): any {
+  const next = clone(context);
+  for (const effect of effects) {
+    if (!safePath(effect.path) || !["set", "increment", "decrement", "add", "remove"].includes(effect.op)) continue;
+    const before = getPath(next, effect.path);
+    let after: any;
+    if (effect.op === "set") after = effect.value;
+    else if (effect.op === "increment") after = Number(before || 0) + Number(effect.value ?? 1);
+    else if (effect.op === "decrement") after = Number(before || 0) - Number(effect.value ?? 1);
+    else if (effect.op === "add") { const list = Array.isArray(before) ? [...before] : []; if (!list.includes(effect.value)) list.push(effect.value); after = list; }
+    else after = (Array.isArray(before) ? before : []).filter(item => item !== effect.value);
+    setPath(next, effect.path, after);
+  }
+  return next;
+}
+function advanceWorldClock(world: RPState["world"], minutes: number): void {
+  const amount = Math.trunc(Number(minutes));
+  if (!Number.isFinite(amount) || amount < 0 || amount > 525600) return;
+  const date = new Date(0);
+  date.setUTCFullYear(world.year, world.month - 1, world.day);
+  date.setUTCHours(world.hour, world.minute, 0, 0);
+  date.setTime(date.getTime() + amount * 60000);
+  world.year = date.getUTCFullYear();
+  world.month = date.getUTCMonth() + 1;
+  world.day = date.getUTCDate();
+  world.hour = date.getUTCHours();
+  world.minute = date.getUTCMinutes();
+}
+function deriveTimeOfDay(world: RPState["world"]): string {
+  return world.hour >= world.sunriseHour && world.hour < world.sunsetHour ? "day" : "night";
+}
+function ensureCharacter(state: RPState, id: string): CharacterState {
+  if (!state.characters[id]) state.characters[id] = { level: 1, powers: [], stats: {}, status: [] };
+  return state.characters[id];
+}
+function evaluateRules(state: RPState, characterId: string): RPState {
+  const next = clone(state);
+  next.world.timeOfDay = deriveTimeOfDay(next.world);
+  const context = { world: next.world, character: ensureCharacter(next, characterId) };
+  const ordered = [...next.rules].filter(r => r.enabled).sort((a,b) => a.priority - b.priority);
+  next.ruleMatches = next.ruleMatches || {};
+  for (const rule of ordered) {
+    const matched = matches(rule.condition, context);
+    const activated = matched && next.ruleMatches[rule.id] !== true;
+    next.ruleMatches[rule.id] = matched;
+    if (activated) {
+      const updated = applyEffects(context, rule.effects);
+      context.character = updated.character;
+      context.world = updated.world;
     }
-
-    async load(): Promise<Partial<LoadResponse<InitStateType, ChatStateType, MessageStateType>>> {
-        /***
-         This is called immediately after the constructor, in case there is some asynchronous code you need to
-         run on instantiation.
-         ***/
-        return {
-            /*** @type boolean @default null
-             @description The 'success' boolean returned should be false IFF (if and only if), some condition is met that means
-              the stage shouldn't be run at all and the iFrame can be closed/removed.
-              For example, if a stage displays expressions and no characters have an expression pack,
-              there is no reason to run the stage, so it would return false here. ***/
-            success: true,
-            /*** @type null | string @description an error message to show
-             briefly at the top of the screen, if any. ***/
-            error: null,
-            initState: null,
-            chatState: null,
-        };
+  }
+  next.characters[characterId] = context.character;
+  next.world = context.world;
+  return next;
+}
+function parseUpdate(content: string): { clean: string; update: any | null } {
+  const match = content.match(UPDATE_TAG);
+  if (!match) return { clean: content, update: null };
+  try { return { clean: content.replace(match[0], "").trimEnd(), update: JSON.parse(match[1].trim()) }; }
+  catch { return { clean: content, update: null }; }
+}
+function validRule(rule: any): rule is Rule {
+  return !!rule && typeof rule.name === "string" && !!rule.condition && Array.isArray(rule.effects)
+    && rule.effects.every((e: any) => safePath(e.path) && ["set","increment","decrement","add","remove"].includes(e.op));
+}
+function applyModelUpdate(state: RPState, update: any, characterId: string): RPState {
+  const next = clone(state);
+  if (typeof update.event === "string" && update.event.trim()) {
+    next.events.push({ id: cryptoId(), description: update.event.slice(0,1000), createdAt: new Date().toISOString() });
+    next.events = next.events.slice(-MAX_EVENTS);
+  }
+  if (Array.isArray(update.memories)) {
+    for (const item of update.memories.slice(0,8)) {
+      if (!LAYERS.includes(item.layer) || typeof item.content !== "string" || !item.content.trim()) continue;
+      next.memories.push({ id: cryptoId(), layer: item.layer, content: item.content.trim().slice(0,1600), importance: Math.max(1,Math.min(5,Number(item.importance || 3))), confidence: Math.max(0,Math.min(1,Number(item.confidence ?? 0.8))), createdAt: new Date().toISOString() });
     }
-
-    async setState(state: MessageStateType): Promise<void> {
-        /***
-         This can be called at any time, typically after a jump to a different place in the chat tree
-         or a swipe. Note how neither InitState nor ChatState are given here. They are not for
-         state that is affected by swiping.
-         ***/
-        if (state != null) {
-            this.myInternalState = {...this.myInternalState, ...state};
-        }
+    next.memories = next.memories.slice(-MAX_MEMORIES);
+  }
+  const char = ensureCharacter(next, characterId);
+  if (Number.isFinite(Number(update.timeAdvanceMinutes)) && Number(update.timeAdvanceMinutes) > 0) {
+    advanceWorldClock(next.world, Number(update.timeAdvanceMinutes));
+  }
+  if (Array.isArray(update.statePatch)) {
+    for (const patch of update.statePatch.slice(0,20)) {
+      const path = String(patch.path || "");
+      if (!safePath(path) || !(path.startsWith("character.") || path.startsWith("world."))) continue;
+      const root = { character: char, world: next.world };
+      const changed = applyEffects(root, [{ path, op: patch.op, value: patch.value, reason: patch.reason }]);
+      Object.assign(char, changed.character || {});
+      Object.assign(next.world, changed.world || {});
     }
-
-    async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatStateType, MessageStateType>>> {
-        /***
-         This is called after someone presses 'send', but before anything is sent to the LLM.
-         ***/
-        const {
-            content,            /*** @type: string
-             @description Just the last message about to be sent. ***/
-            anonymizedId,       /*** @type: string
-             @description An anonymized ID that is unique to this individual
-              in this chat, but NOT their Chub ID. ***/
-            isBot             /*** @type: boolean
-             @description Whether this is itself from another bot, ex. in a group chat. ***/
-        } = userMessage;
-        return {
-            /*** @type null | string @description A string to add to the
-             end of the final prompt sent to the LLM,
-             but that isn't persisted. ***/
-            stageDirections: null,
-            /*** @type MessageStateType | null @description the new state after the userMessage. ***/
-            messageState: {'someKey': this.myInternalState['someKey']},
-            /*** @type null | string @description If not null, the user's message itself is replaced
-             with this value, both in what's sent to the LLM and in the database. ***/
-            modifiedMessage: null,
-            /*** @type null | string @description A system message to append to the end of this message.
-             This is unique in that it shows up in the chat log and is sent to the LLM in subsequent messages,
-             but it's shown as coming from a system user and not any member of the chat. If you have things like
-             computed stat blocks that you want to show in the log, but don't want the LLM to start trying to
-             mimic/output them, they belong here. ***/
-            systemMessage: null,
-            /*** @type null | string @description an error message to show
-             briefly at the top of the screen, if any. ***/
-            error: null,
-            chatState: null,
-        };
+  }
+  if (Array.isArray(update.proposedRules)) {
+    for (const proposal of update.proposedRules.slice(0,5)) {
+      const rule = { ...proposal, id: cryptoId(), enabled: false, priority: Number(proposal.priority || 100) };
+      if (validRule(rule)) next.pendingRules.push(rule);
     }
+    next.pendingRules = next.pendingRules.slice(-20);
+  }
+  next.world.timeOfDay = deriveTimeOfDay(next.world);
+  next.characters[characterId] = char;
+  return next;
+}
+function cryptoId(): string { return "rp_" + Math.random().toString(36).slice(2,12); }
+function stableHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) { hash ^= value.charCodeAt(i); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(36);
+}
+function summarize(state: RPState, characterId: string, config: Config, query = ""): string {
+  const character = ensureCharacter(state, characterId);
+  const terms = new Set((query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []).filter(term => term.length > 2));
+  const memories = [...state.memories].map(memory => {
+    const words = new Set((memory.content.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []));
+    let overlap = 0;
+    for (const term of terms) if (words.has(term)) overlap++;
+    const recency = Date.parse(memory.createdAt) || 0;
+    return { memory, score: overlap * 4 + memory.importance * 1.5 + recency / 1e15 };
+  }).sort((a,b) => b.score - a.score).slice(0, Math.max(3, Math.min(20, config.memoryLimit || 12))).map(item => item.memory);
+  const rules = state.rules.filter(r => r.enabled).sort((a,b) => a.priority - b.priority);
+  return [
+    "[RP-MEMORY: AUTHORITATIVE STORY STATE]",
+    "World: " + state.world.name,
+    "In-world date/time: Year " + state.world.year + ", Month " + state.world.month + ", Day " + state.world.day + " — " + String(state.world.hour).padStart(2,"0") + ":" + String(state.world.minute).padStart(2,"0") + " (" + state.world.timeOfDay + ")",
+    "Character state: " + JSON.stringify(character),
+    "Active rules: " + (rules.length ? rules.map(r => r.name + ": " + r.description).join(" | ") : "none"),
+    "Important memories: " + (memories.length ? memories.map(m => "[" + m.layer + "] " + m.content).join(" | ") : "none"),
+    "Pending rule proposals: " + state.pendingRules.length,
+    "These values are canonical. Do not reset, contradict, or invent changes to them."
+  ].join("\n").slice(0, Math.max(2500, Math.min(12000, config.contextLimit || 7000)));
+}
 
-    async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatStateType, MessageStateType>>> {
-        /***
-         This is called immediately after a response from the LLM.
-         ***/
-        const {
-            content,            /*** @type: string
-             @description The LLM's response. ***/
-            anonymizedId,       /*** @type: string
-             @description An anonymized ID that is unique to this individual
-              in this chat, but NOT their Chub ID. ***/
-            isBot             /*** @type: boolean
-             @description Whether this is from a bot, conceivably always true. ***/
-        } = botMessage;
-        return {
-            /*** @type null | string @description A string to add to the
-             end of the final prompt sent to the LLM,
-             but that isn't persisted. ***/
-            stageDirections: null,
-            /*** @type MessageStateType | null @description the new state after the botMessage. ***/
-            messageState: {'someKey': this.myInternalState['someKey']},
-            /*** @type null | string @description If not null, the bot's response itself is replaced
-             with this value, both in what's sent to the LLM subsequently and in the database. ***/
-            modifiedMessage: null,
-            /*** @type null | string @description an error message to show
-             briefly at the top of the screen, if any. ***/
-            error: null,
-            systemMessage: null,
-            chatState: null
-        };
+export class Stage extends StageBase<InitState, ChatState, MessageState, Config> {
+  private state: RPState;
+  private characters: Record<string, any>;
+  private config: Config;
+  private initial: InitState | null;
+  private lastUserMessage: Message | null = null;
+  private currentBridgeTurnId = "";
+
+  constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
+    super(data);
+    this.state = clone(data.messageState || initialState(data.initState?.worldName || "Untitled World"));
+    this.characters = data.characters || {};
+    this.config = data.config || {};
+    this.initial = data.initState || null;
+  }
+
+  async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
+    // Canonical local state is deliberately scoped to Chub's persisted chat/branch messageState.
+    // Do not sync the whole RPState through user-wide storage: that can leak one story into another.
+    const initState = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
+    this.initial = initState;
+    return { success: true, error: null, initState, chatState: null, messageState: this.state };
+  }
+
+  async setState(state: MessageState): Promise<void> {
+    if (state && state.schemaVersion === 1) this.state = clone(state);
+  }
+
+  private targetCharacter(message: Message): string {
+    if (message.promptForId && this.characters[message.promptForId]) return message.promptForId;
+    const bot = Object.entries(this.characters).find(([, character]: [string, any]) => character?.is_bot || character?.isBot);
+    return bot?.[0] || Object.keys(this.characters)[0] || "default-character";
+  }
+
+  private remoteEnabled(): boolean { return !!(this.config.remoteMemoryUrl && this.config.remoteMemoryToken); }
+
+  private async remoteRequest(path: string, payload: any): Promise<any> {
+    const base = String(this.config.remoteMemoryUrl || "").replace(/\/+$/, "");
+    const response = await fetch(base + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + this.config.remoteMemoryToken },
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok) throw new Error("RP Memory server returned " + response.status);
+    return response.json();
+  }
+
+  private async openRemoteSession(characterId: string): Promise<string> {
+    if (!this.remoteEnabled()) return "";
+    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
+    const character = this.characters[characterId] || {};
+    const signature = [character.name, character.personality, character.scenario, character.description].join("|");
+    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
+    const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + (signature || characterId));
+    const result = await this.remoteRequest("/api/chub/session/open", {
+      externalSessionId: this.state.bridgeSessionId,
+      storyId: remoteStoryId,
+      characterId: remoteCharacterId,
+      title: this.state.world.name,
+      story: { title: this.state.world.name, description: character.scenario || "", genre: "Roleplay", setting: character.description || "" },
+      character: { name: character.name || "Chub character", description: [character.personality, character.description, character.scenario].filter(Boolean).join("\n") }
+    });
+    return result.id;
+  }
+
+  async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    const characterId = this.targetCharacter(userMessage);
+    this.lastUserMessage = userMessage;
+    this.state = evaluateRules(this.state, characterId);
+    const command = userMessage.content.trim().toLowerCase();
+    let modifiedMessage: string | null = null;
+    let systemMessage: string | null = null;
+    if (command === "/rp approve") {
+      const approved = this.state.pendingRules.map(rule => ({ ...rule, enabled: true }));
+      this.state.rules.push(...approved);
+      this.state.pendingRules = [];
+      this.state = evaluateRules(this.state, characterId);
+      modifiedMessage = "Continue the roleplay naturally. The player has approved the pending world rules.";
+      systemMessage = "RP Memory: " + approved.length + " rule proposal(s) activated.";
+    } else if (command === "/rp status") {
+      modifiedMessage = "Continue the roleplay naturally without treating the status command as story dialogue.";
+      const character = ensureCharacter(this.state, characterId);
+      systemMessage = "RP Memory status — Level " + character.level + "; powers: " + character.powers.join(", ") + "; world time: " + this.state.world.timeOfDay + "; memories: " + this.state.memories.length + "; pending rules: " + this.state.pendingRules.length + ".";
     }
-
-
-    render(): ReactElement {
-        /***
-         There should be no "work" done here. Just returning the React element to display.
-         If you're unfamiliar with React and prefer video, I've heard good things about
-         @link https://scrimba.com/learn/learnreact but haven't personally watched/used it.
-
-         For creating 3D and game components, react-three-fiber
-           @link https://docs.pmnd.rs/react-three-fiber/getting-started/introduction
-           and the associated ecosystem of libraries are quite good and intuitive.
-
-         Cuberun is a good example of a game built with them.
-           @link https://github.com/akarlsten/cuberun (Source)
-           @link https://cuberun.adamkarlsten.com/ (Demo)
-         ***/
-        return <div style={{
-            width: '100vw',
-            height: '100vh',
-            display: 'grid',
-            alignItems: 'stretch'
-        }}>
-            <div>Hello World! I'm an empty stage! With {this.myInternalState['someKey']}!</div>
-            <div>There is/are/were {this.myInternalState['numChars']} character(s)
-                and {this.myInternalState['numUsers']} human(s) here.
-            </div>
-        </div>;
+    let directions = summarize(this.state, characterId, this.config, userMessage.content) + [
+      "",
+      "[RP-MEMORY UPDATE PROTOCOL]",
+      "After your normal story response, append one machine-readable block only if a persistent fact, event, state change, elapsed in-world time, or rule proposal is clearly established:",
+      "<rp_memory_update>{\"event\":\"brief confirmed event or omit\",\"timeAdvanceMinutes\":30,\"memories\":[{\"layer\":\"episodic\",\"content\":\"confirmed durable fact\",\"importance\":3,\"confidence\":0.9}],\"statePatch\":[{\"path\":\"character.level\",\"op\":\"increment\",\"value\":1,\"reason\":\"explicit level-up\}],\"proposedRules\":[]}</rp_memory_update>",
+      "Allowed memory layers: " + LAYERS.join(", ") + ".",
+      "Allowed state operations: set, increment, decrement, add, remove. Allowed state roots: character. and world.",
+      "Set timeAdvanceMinutes only when the story explicitly establishes elapsed in-world time; do not guess. Only update level, powers, stats, relationships, inventory, world date/time, or rules when the story explicitly establishes the change. Do not invent progress. New rules go into proposals and remain inactive until the user sends /rp approve.",
+      "If no persistent update is warranted, do not emit a block."
+    ].join("\n");
+    if (this.remoteEnabled()) {
+      try {
+        const sessionId = await this.openRemoteSession(characterId);
+        this.currentBridgeTurnId = String(userMessage.anonymizedId || this.state.events.length + ":" + Date.now());
+        const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
+        const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
+        if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
+        await this.remoteRequest("/api/chub/turn/commit", { sessionId, externalMessageId: sessionId + ":user:" + this.currentBridgeTurnId, role: "user", content: userMessage.content });
+      } catch (error) {
+        console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
+      }
     }
+    return { stageDirections: directions, messageState: this.state, modifiedMessage, systemMessage, chatState: null, error: null };
+  }
 
+  async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    const characterId = this.targetCharacter(botMessage);
+    const parsed = parseUpdate(botMessage.content || "");
+    if (this.remoteEnabled() && this.state.bridgeSessionId) {
+      try {
+        const sessionId = await this.openRemoteSession(characterId);
+        await this.remoteRequest("/api/chub/turn/commit", {
+          sessionId,
+          externalMessageId: sessionId + ":assistant:" + String(botMessage.anonymizedId || this.currentBridgeTurnId),
+          role: "assistant",
+          content: parsed.clean || botMessage.content || "",
+          observations: Array.isArray(parsed.update?.memories) ? parsed.update.memories : []
+        });
+      } catch (error) {
+        console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
+      }
+    }
+    if (parsed.update && typeof parsed.update === "object") this.state = applyModelUpdate(this.state, parsed.update, characterId);
+    this.state = evaluateRules(this.state, characterId);
+    return {
+      stageDirections: null,
+      messageState: this.state,
+      modifiedMessage: parsed.update ? parsed.clean : null,
+      systemMessage: null,
+      chatState: null,
+      error: null
+    };
+  }
+
+  render(): ReactElement {
+    const character = this.state.characters[Object.keys(this.state.characters)[0]] || { level: 1, powers: [] };
+    return <div style={{fontFamily:"system-ui",padding:12,color:"white",background:"#151b25",borderRadius:10}}>
+      <strong>RP Memory · Active</strong>
+      <div>World: {this.state.world.name}</div>
+      <div>In-world time: Y{this.state.world.year} M{this.state.world.month} D{this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
+      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Memories: {this.state.memories.length}</div>
+      <div>Active rules: {this.state.rules.filter(r=>r.enabled).length} · Pending proposals: {this.state.pendingRules.length}</div>
+      <small>Chat commands: /rp status · /rp approve</small>
+    </div>;
+  }
 }
