@@ -18,14 +18,12 @@ type RPState = {
   ruleMatches: Record<string, boolean>;
   events: Array<{ id: string; description: string; createdAt: string }>;
   bridgeSessionId?: string;
-  bridgeTurnIndex?: number;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
 type InitState = { initializedAt: string; worldName: string };
 type ChatState = { note?: string };
 type MessageState = RPState;
-const PROFILE_KEY_PREFIX = "rp_mem_";
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
 const MAX_MEMORIES = 300;
@@ -43,7 +41,6 @@ function initialState(worldName = "Untitled World"): RPState {
     ruleMatches: {},
     events: [],
     bridgeSessionId: "",
-    bridgeTurnIndex: 0
   };
 }
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
@@ -220,50 +217,23 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private characters: Record<string, any>;
   private config: Config;
   private initial: InitState | null;
-  private userId: string;
-  private profileStorageKey: string;
-  private hadMessageState: boolean;
   private lastUserMessage: Message | null = null;
   private currentBridgeTurnId = "";
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
-    this.hadMessageState = !!data.messageState;
     this.state = clone(data.messageState || initialState(data.initState?.worldName || "Untitled World"));
     this.characters = data.characters || {};
     this.config = data.config || {};
     this.initial = data.initState || null;
-    this.userId = (data as any).userId || "";
-    const primary = Object.values(this.characters)[0] as any;
-    const signature = primary ? [primary.name, primary.personality, primary.scenario, primary.description].join("|") : "default-world";
-    this.profileStorageKey = PROFILE_KEY_PREFIX + stableHash(signature);
   }
 
   async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
-    const storage = (this as any).storage;
-    if (!this.hadMessageState && this.userId && this.profileStorageKey && storage) {
-      try {
-        const stored = await storage.get(this.profileStorageKey).forUser(this.userId);
-        const profile = stored.data?.find((item: any) => item.key === this.profileStorageKey)?.value as RPState | undefined;
-        if (profile?.schemaVersion === 1) this.state = clone(profile);
-      } catch (error) {
-        console.warn("RP Memory: cross-chat profile fetch failed; using chat state.", error);
-      }
-    }
+    // Canonical local state is deliberately scoped to Chub's persisted chat/branch messageState.
+    // Do not sync the whole RPState through user-wide storage: that can leak one story into another.
     const initState = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
     this.initial = initState;
     return { success: true, error: null, initState, chatState: null, messageState: this.state };
-  }
-
-  private async persistUserProfile(): Promise<void> {
-    const storage = (this as any).storage;
-    if (!this.userId || !this.profileStorageKey || !storage) return;
-    try {
-      const result = await storage.set(this.profileStorageKey, this.state).forUser();
-      if (result.error) console.warn("RP Memory: cross-chat profile save failed:", result.error);
-    } catch (error) {
-      console.warn("RP Memory: cross-chat profile save failed.", error);
-    }
   }
 
   async setState(state: MessageState): Promise<void> {
@@ -326,7 +296,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       const character = ensureCharacter(this.state, characterId);
       systemMessage = "RP Memory status — Level " + character.level + "; powers: " + character.powers.join(", ") + "; world time: " + this.state.world.timeOfDay + "; memories: " + this.state.memories.length + "; pending rules: " + this.state.pendingRules.length + ".";
     }
-    await this.persistUserProfile();
     let directions = summarize(this.state, characterId, this.config, userMessage.content) + [
       "",
       "[RP-MEMORY UPDATE PROTOCOL]",
@@ -340,7 +309,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (this.remoteEnabled()) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        this.currentBridgeTurnId = String(this.state.bridgeTurnIndex || 0);
+        this.currentBridgeTurnId = String(userMessage.anonymizedId || this.state.events.length + ":" + Date.now());
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
         if (memories.length) directions += "\\n\\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\\n");
@@ -360,12 +329,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         const sessionId = await this.openRemoteSession(characterId);
         await this.remoteRequest("/api/chub/turn/commit", {
           sessionId,
-          externalMessageId: sessionId + ":assistant:" + this.currentBridgeTurnId,
+          externalMessageId: sessionId + ":assistant:" + String(botMessage.anonymizedId || this.currentBridgeTurnId),
           role: "assistant",
           content: parsed.clean || botMessage.content || "",
           observations: Array.isArray(parsed.update?.memories) ? parsed.update.memories : []
         });
-        this.state.bridgeTurnIndex = Number(this.state.bridgeTurnIndex || 0) + 1;
       } catch (error) {
         console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
       }
