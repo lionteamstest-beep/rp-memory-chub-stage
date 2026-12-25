@@ -191,9 +191,9 @@ function stableHash(value: string): string {
 }
 function summarize(state: RPState, characterId: string, config: Config, query = ""): string {
   const character = ensureCharacter(state, characterId);
-  const terms = new Set((query.toLowerCase().match(/[\\p{L}\\p{N}_]+/gu) || []).filter(term => term.length > 2));
+  const terms = new Set((query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []).filter(term => term.length > 2));
   const memories = [...state.memories].map(memory => {
-    const words = new Set((memory.content.toLowerCase().match(/[\\p{L}\\p{N}_]+/gu) || []));
+    const words = new Set((memory.content.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []));
     let overlap = 0;
     for (const term of terms) if (words.has(term)) overlap++;
     const recency = Date.parse(memory.createdAt) || 0;
@@ -272,7 +272,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       characterId: remoteCharacterId,
       title: this.state.world.name,
       story: { title: this.state.world.name, description: character.scenario || "", genre: "Roleplay", setting: character.description || "" },
-      character: { name: character.name || "Chub character", description: [character.personality, character.description, character.scenario].filter(Boolean).join("\\n") }
+      character: { name: character.name || "Chub character", description: [character.personality, character.description, character.scenario].filter(Boolean).join("\n") }
     });
     return result.id;
   }
@@ -312,7 +312,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         this.currentBridgeTurnId = String(userMessage.anonymizedId || this.state.events.length + ":" + Date.now());
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
-        if (memories.length) directions += "\\n\\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\\n");
+        if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
         await this.remoteRequest("/api/chub/turn/commit", { sessionId, externalMessageId: sessionId + ":user:" + this.currentBridgeTurnId, role: "user", content: userMessage.content });
       } catch (error) {
         console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
@@ -340,7 +340,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     }
     if (parsed.update && typeof parsed.update === "object") this.state = applyModelUpdate(this.state, parsed.update, characterId);
     this.state = evaluateRules(this.state, characterId);
-    await this.persistUserProfile();
     return {
       stageDirections: null,
       messageState: this.state,
