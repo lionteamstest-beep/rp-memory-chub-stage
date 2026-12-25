@@ -28,6 +28,13 @@ The Stage metadata is in `public/chub_meta.yaml`. Configure these values in Chub
 
 Do not commit server tokens or other secrets. The Stage iframe cannot connect to a phone's `127.0.0.1`; the remote server must be reachable over HTTPS.
 
+## Isolation and persistence
+
+- Canonical local state is stored in Chub `messageState`, so each chat/branch carries its own state snapshot.
+- The Stage intentionally does not copy an entire story state into user-wide storage. That avoids leaking memories, relationships, or world state between unrelated stories.
+- Remote server sessions are separately bound to story and character IDs. Cross-chat continuity is only shared when the same story/character identity is intentionally derived; live Chub branch behavior still requires runtime testing.
+- User/assistant archive IDs use Chub message identifiers where available so retries are idempotent.
+
 ## Lifecycle
 
 - `beforePrompt`: load story context, retrieve remote memories, and archive the user turn.
