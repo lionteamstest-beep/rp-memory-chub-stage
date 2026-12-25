@@ -33,3 +33,6 @@ config_schema:
       maximum: 16000
       default: 7000
   required: []
+
+github_path: 'https://github.com/lionteamstest-beep/rp-memory-chub-stage'
+
