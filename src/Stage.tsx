@@ -245,7 +245,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private config: Config;
   private initial: InitState | null;
   private lastUserMessage: Message | null = null;
-  private currentBridgeTurnId = "";
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
@@ -382,7 +381,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       "If no persistent update is warranted, do not emit a block."
     ].join("\n");
     if (!this.remoteEnabled()) {
-      this.state.remoteStatus = !this.config.remoteMemoryUrl ? "CONFIG MISSING: server URL" : "CONFIG MISSING: private access token";
+      this.state.remoteStatus = "CONFIG MISSING: private access token";
     }
     if (this.remoteEnabled()) {
       try {
