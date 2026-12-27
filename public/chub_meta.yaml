@@ -18,7 +18,7 @@ config_schema:
       type: string
       format: password
       title: "Private RP Memory Access Token"
-      description: "Personal bearer token configured on your RP Memory server. Never share this token or publish it in source code."
+      description: "Required: paste the private bearer token supplied for your RP Memory bridge. Keep it secret; never publish it in source code."
       default: ""
     memoryLimit:
       type: integer
@@ -32,7 +32,8 @@ config_schema:
       minimum: 2500
       maximum: 16000
       default: 7000
-  required: []
+  required:
+    - remoteMemoryToken
 
 github_path: 'https://github.com/lionteamstest-beep/rp-memory-chub-stage'
 
