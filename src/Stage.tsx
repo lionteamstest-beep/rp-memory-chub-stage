@@ -408,7 +408,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
-        const archived = await this.flushArchiveQueue(sessionId);
+        await this.flushArchiveQueue(sessionId);
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
@@ -427,9 +427,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        const observations = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8);
-        const archived = await this.flushArchiveQueue(sessionId);
-        const acceptedForSubmission = observations.length;
+        await this.flushArchiveQueue(sessionId);
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
