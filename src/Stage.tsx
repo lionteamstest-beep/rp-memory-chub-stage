@@ -290,7 +290,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
     const suppliedId = String(message.anonymizedId || "").trim();
-    const identity = suppliedId ? suppliedId + ":" + stableHash(content) : Date.now() + ":" + stableHash(content);
+    const identity = suppliedId ? suppliedId + ":content:" + stableHash(content) : Date.now() + ":" + stableHash(content);
     const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + identity;
     const existing = this.state.archiveQueue.find(item => item.externalMessageId === externalMessageId);
     if (existing) {
@@ -319,6 +319,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Chub can reuse anonymized IDs after an edit. Recover the queued item
         // with a deterministic content-qualified ID instead of blocking the queue.
         if (!/HTTP 409:.*Message ID replayed with different content/i.test(String((error as any)?.message || error))) throw error;
+        // New IDs already use this suffix; only legacy queued IDs need migration.
+        if (/:content:[a-z0-9]+$/.test(item.externalMessageId)) throw error;
         item.externalMessageId = item.externalMessageId + ":content:" + stableHash(item.content);
         payload.externalMessageId = item.externalMessageId;
         result = await this.remoteRequest("/api/chub/turn/commit", payload);
