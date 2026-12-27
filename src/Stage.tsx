@@ -20,6 +20,7 @@ type RPState = {
   bridgeSessionId?: string;
   remoteStatus?: string;
   queuedRemoteObservations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>;
+  archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
@@ -43,6 +44,7 @@ function initialState(worldName = "Untitled World"): RPState {
     ruleMatches: {},
     events: [],
     bridgeSessionId: "",
+    archiveQueue: [],
   };
 }
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
@@ -243,7 +245,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private config: Config;
   private initial: InitState | null;
   private lastUserMessage: Message | null = null;
-  private currentBridgeTurnId = "";
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
@@ -271,10 +272,48 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     return bot?.[0] || Object.keys(this.characters)[0] || "default-character";
   }
 
-  private remoteEnabled(): boolean { return !!(this.config.remoteMemoryUrl && this.config.remoteMemoryToken); }
+  private remoteBaseUrl(): string {
+    return String(this.config.remoteMemoryUrl || "https://rp-memory-chub-bridge.lionteamstest.workers.dev").trim().replace(/\/+$/, "");
+  }
+
+  private remoteEnabled(): boolean { return !!this.config.remoteMemoryToken; }
+
+  private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
+    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
+    const content = String(message.content || "");
+    if (!content.trim()) return;
+    if (!this.state.archiveQueue) this.state.archiveQueue = [];
+    const suppliedId = String(message.anonymizedId || "").trim();
+    const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + (suppliedId || Date.now() + ":" + stableHash(content));
+    const existing = this.state.archiveQueue.find(item => item.externalMessageId === externalMessageId);
+    if (existing) {
+      if (observations?.length) existing.observations = observations;
+      return;
+    }
+    this.state.archiveQueue.push({ externalMessageId, role, content, ...(observations?.length ? { observations } : {}) });
+  }
+
+  private async flushArchiveQueue(sessionId: string): Promise<number> {
+    const queue = this.state.archiveQueue || [];
+    let archived = 0;
+    while (queue.length) {
+      const item = queue[0];
+      await this.remoteRequest("/api/chub/turn/commit", {
+        sessionId,
+        externalMessageId: item.externalMessageId,
+        role: item.role,
+        content: item.content,
+        ...(item.observations?.length ? { observations: item.observations } : {})
+      });
+      queue.shift();
+      archived++;
+    }
+    this.state.archiveQueue = queue;
+    return archived;
+  }
 
   private async remoteRequest(path: string, payload: any): Promise<any> {
-    const base = String(this.config.remoteMemoryUrl || "").replace(/\/+$/, "");
+    const base = this.remoteBaseUrl();
     const response = await fetch(base + path, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer " + this.config.remoteMemoryToken },
@@ -309,8 +348,9 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(userMessage);
     this.lastUserMessage = userMessage;
-    // Archive every turn remotely, but never turn raw chat text into a memory.
+    // Raw transcript archival is unconditional: queue the user's exact message before any optional memory extraction.
     this.state = evaluateRules(this.state, characterId);
+    this.queueArchiveMessage("user", userMessage);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
     let systemMessage: string | null = null;
@@ -329,6 +369,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     let directions = summarize(this.state, characterId, this.config, userMessage.content) + [
       "",
       "[RP-MEMORY UPDATE PROTOCOL]",
+      "The complete user and assistant transcript is archived automatically by the Stage; this block is OPTIONAL enrichment only and is never required to save messages.",
       "After your normal story response, append one machine-readable block only if a persistent fact, event, state change, elapsed in-world time, or rule proposal is clearly established:",
       "<rp_memory_update>{\"event\":\"brief confirmed event or omit\",\"timeAdvanceMinutes\":30,\"memories\":[{\"layer\":\"episodic\",\"content\":\"confirmed durable fact\",\"importance\":3,\"confidence\":0.9}],\"statePatch\":[{\"path\":\"character.level\",\"op\":\"increment\",\"value\":1,\"reason\":\"explicit level-up\}],\"proposedRules\":[]}</rp_memory_update>",
       "Allowed memory layers: " + LAYERS.join(", ") + ".",
@@ -340,17 +381,16 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       "If no persistent update is warranted, do not emit a block."
     ].join("\n");
     if (!this.remoteEnabled()) {
-      this.state.remoteStatus = !this.config.remoteMemoryUrl ? "CONFIG MISSING: server URL" : "CONFIG MISSING: private access token";
+      this.state.remoteStatus = "CONFIG MISSING: private access token";
     }
     if (this.remoteEnabled()) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        this.currentBridgeTurnId = String(userMessage.anonymizedId || this.state.events.length + ":" + Date.now());
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
-        const archived = await this.remoteRequest("/api/chub/turn/commit", { sessionId, externalMessageId: sessionId + ":user:" + this.currentBridgeTurnId, role: "user", content: userMessage.content });
-        this.state.remoteStatus = "CONNECTED · user message archived · " + (memories.length ? memories.length + " memories retrieved" : "no accepted memories yet");
+        const archived = await this.flushArchiveQueue(sessionId);
+        this.state.remoteStatus = "CONNECTED · transcript sync active · " + archived + " message(s) synced · " + (memories.length ? memories.length + " memories retrieved" : "no accepted memories yet");
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
@@ -363,18 +403,15 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
+    this.queueArchiveMessage("assistant", botMessage,
+      (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8));
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        await this.remoteRequest("/api/chub/turn/commit", {
-          sessionId,
-          externalMessageId: sessionId + ":assistant:" + String(botMessage.anonymizedId || this.currentBridgeTurnId),
-          role: "assistant",
-          content: parsed.clean || botMessage.content || "",
-          observations: (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8)
-        });
-        const acceptedForSubmission = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).length;
-        this.state.remoteStatus = "CONNECTED · assistant message archived · " + acceptedForSubmission + " validated memory observation(s) submitted";
+        const observations = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8);
+        const archived = await this.flushArchiveQueue(sessionId);
+        const acceptedForSubmission = observations.length;
+        this.state.remoteStatus = "CONNECTED · full transcript sync active · " + archived + " message(s) synced · " + acceptedForSubmission + " optional memory fact(s) submitted";
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
@@ -398,10 +435,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       <strong>RP Memory · Active</strong>
       <div>World: {this.state.world.name}</div>
       <div>In-world time: Y{this.state.world.year} M{this.state.world.month} D{this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
-      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Local memories: {this.state.memories.length}</div>
+      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Local structured memories: {this.state.memories.length}</div>
+      <div>Pending transcript sync: {this.state.archiveQueue?.length || 0} message(s)</div>
       <div>Active rules: {this.state.rules.filter(r=>r.enabled).length} · Pending rule proposals: {this.state.pendingRules.length}</div>
       <div style={{fontSize:12,opacity:0.85,marginTop:4}}>Server: {this.state.remoteStatus || (this.remoteEnabled() ? "Not tested yet · send a message" : "Configuration missing")}</div>
-      <small>Automatic episodic capture is on · Commands: /rp status · /rp approve</small>
+      <small>Full transcript auto-archive is independent of optional memory extraction · Commands: /rp status · /rp approve</small>
     </div>;
   }
 }
