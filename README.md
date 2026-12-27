@@ -1,46 +1,51 @@
 # RP Memory — Chub Stage
 
-A Chub Stage adapter for the RP Memory system.
+A Chub Stage adapter for the RP Memory system, with automatic transcript archival and server-side long-term memory extraction.
 
 ## Development
-
-This repository preserves the official `@chub-ai/stages-ts` template structure and dependency versions.
 
 ```bash
 yarn install
 yarn dev
-```
-
-Build the distributable Stage package:
-
-```bash
 yarn build
 ```
 
 ## Chub configuration
 
-The Stage metadata is in `public/chub_meta.yaml`. Configure these values in Chub after publishing:
+Configure these values in Chub after publishing:
 
-- **RP Memory Server URL** — the public HTTPS origin of your RP Memory server.
-- **Private RP Memory Access Token** — the bearer token configured on that server.
-- **Memories to retrieve** — number of candidate memories requested per turn.
-- **Local context character budget** — maximum local memory context size.
+- **RP Memory Server URL** — defaults to the deployed HTTPS bridge.
+- **Private RP Memory Access Token** — required bearer token; keep it secret.
+- **Memories to retrieve** — number of relevant memories requested per turn.
+- **Local context character budget** — maximum local context size.
 
-Do not commit server tokens or other secrets. The Stage iframe cannot connect to a phone's `127.0.0.1`; the remote server must be reachable over HTTPS.
+Do not commit server tokens. The Stage iframe cannot connect to a phone's `127.0.0.1`; the bridge must be reachable over HTTPS.
 
-## Isolation and persistence
+## Persistence and extraction
 
-- Canonical local state is stored in Chub `messageState`, so each chat/branch carries its own state snapshot.
-- The Stage intentionally does not copy an entire story state into user-wide storage. That avoids leaking memories, relationships, or world state between unrelated stories.
-- Remote story identity includes the per-chat `bridgeSessionId` as well as world and character metadata, preventing two separate chats with identical character cards/world names from silently sharing remote memories. Chub branch/fork behavior still requires runtime testing because branch-specific IDs are not yet confirmed from the Stage runtime.
-- User/assistant archive IDs use Chub message identifiers where available so retries are idempotent.
+- Every non-empty user and assistant message is archived verbatim to the remote D1 transcript independently of model-generated tags or memory instructions.
+- The bridge queues an extraction job for each assistant turn and analyzes the recent transcript using Cloudflare Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`).
+- Extraction is constrained to explicit, durable, story-relevant facts. It excludes filler, transient narration, speculation and out-of-character personal details.
+- Accepted memories are stored in the seven RP Memory layers: core, character, relationship, story, semantic, episodic and world lore.
+- The bridge reserves at most 4,800 Workers AI neurons per UTC day for this project (30 requests × 160 reserved neurons); jobs remain queued when the daily budget is reached. Workers AI currently includes 10,000 neurons/day at no charge; this project deliberately caps its own reservation below that limit.
+- Raw transcript archival continues even if AI extraction is unavailable or the daily AI allowance is exhausted.
+- The Stage displays archived-message and remote-memory counts separately from its local state memories.
 
-## Lifecycle
+## Isolation
 
-- `beforePrompt`: load story context, retrieve remote memories, and archive the user turn.
-- `afterResponse`: archive the assistant turn and submit model-proposed memory observations.
-- Memory proposals remain pending for review by the RP Memory server; they are not automatically canonicalized by the Stage.
+- Canonical local state is stored in Chub `messageState`, scoped to each chat/branch.
+- Remote sessions are bound to a story and character identity derived from the chat session and character card.
+- Extracted facts are scoped to the active character's POV to avoid accidental cross-character disclosure.
 
-## Validation status
+## Bridge deployment
 
-A successful local template build and a live Chub integration test are required before publishing. The remote bridge also needs a persistent deployment with authentication, CORS allowlisting, and tenant/story isolation configured.
+The deployed Worker source is maintained in `worker/index.js`. It requires:
+- D1 binding `DB`
+- Workers AI binding `AI`
+- secret binding `RP_CHUB_API_TOKEN`
+
+The D1 schema includes `memory_extraction_jobs` and `ai_usage_daily`; the automatic acceptance trigger stores high-confidence, durable candidate facts in `memories`.
+
+## Validation
+
+A passing Stage build confirms compilation only. A real Chub turn is still required to verify end-to-end archival, AI extraction, candidate acceptance and memory retrieval against the deployed Worker.
