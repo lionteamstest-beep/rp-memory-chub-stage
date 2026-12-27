@@ -185,6 +185,21 @@ function applyModelUpdate(state: RPState, update: any, characterId: string): RPS
   next.characters[characterId] = char;
   return next;
 }
+function captureAutomaticMemory(state: RPState, layer: Layer, rawContent: string, importance = 2): void {
+  const content = String(rawContent || "").replace(/<rp_memory_update>[\\s\\S]*?<\\/rp_memory_update>/gi, "").replace(/\\s+/g, " ").trim();
+  if (content.length < 45) return;
+  const excerpt = content.slice(0, 900);
+  const fingerprint = excerpt.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim();
+  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  if (!exists) {
+    state.memories.push({ id: cryptoId(), layer, content: excerpt, importance, confidence: 0.65, createdAt: new Date().toISOString() });
+    state.memories = state.memories.slice(-MAX_MEMORIES);
+  }
+  state.queuedRemoteObservations = [...(state.queuedRemoteObservations || [])];
+  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  if (!queued) state.queuedRemoteObservations.push({ layer, content: excerpt, importance, confidence: 0.65 });
+  state.queuedRemoteObservations = state.queuedRemoteObservations.slice(-12);
+}
 function cryptoId(): string { return "rp_" + Math.random().toString(36).slice(2,12); }
 function stableHash(value: string): string {
   let hash = 2166136261;
@@ -285,7 +300,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(userMessage);
-    this.lastUserMessage = userMessage;
+    this.lastUserMessage = userMessage;\n    // Automatically retain meaningful player turns as episodic memory.\n    captureAutomaticMemory(this.state, "episodic", "Player: " + userMessage.content, 2);
     this.state = evaluateRules(this.state, characterId);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
@@ -348,7 +363,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(botMessage);
-    const parsed = parseUpdate(botMessage.content || "");
+    const parsed = parseUpdate(botMessage.content || "");\n    // Fallback capture keeps meaningful character turns even when the model omits the optional update tag.\n    captureAutomaticMemory(this.state, "episodic", "Character: " + (parsed.clean || botMessage.content || ""), 2);
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
@@ -384,10 +399,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       <strong>RP Memory · Active</strong>
       <div>World: {this.state.world.name}</div>
       <div>In-world time: Y{this.state.world.year} M{this.state.world.month} D{this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
-      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Memories: {this.state.memories.length}</div>
+      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Local memories: {this.state.memories.length}</div>
       <div>Active rules: {this.state.rules.filter(r=>r.enabled).length} · Pending rule proposals: {this.state.pendingRules.length}</div>
       <div style={{fontSize:12,opacity:0.85,marginTop:4}}>Server: {this.state.remoteStatus || (this.remoteEnabled() ? "Not tested yet · send a message" : "Configuration missing")}</div>
-      <small>Chat commands: /rp status · /rp approve · /rp remember [fact]</small>
+      <small>Automatic episodic capture is on · Commands: /rp status · /rp approve</small>
     </div>;
   }
 }
