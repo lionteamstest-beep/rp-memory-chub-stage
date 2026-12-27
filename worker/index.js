@@ -186,9 +186,11 @@ async function processNextExtraction(env) {
     });
     const output = typeof result?.response === "string"
       ? result.response
-      : typeof result?.choices?.[0]?.message?.content === "string"
-        ? result.choices[0].message.content
-        : "";
+      : result?.response && typeof result.response === "object"
+        ? JSON.stringify(result.response)
+        : typeof result?.choices?.[0]?.message?.content === "string"
+          ? result.choices[0].message.content
+          : "";
     if (!output) throw new Error("AI extractor returned no JSON content");
     const parsed = JSON.parse(output);
     const items = Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : [];
