@@ -153,13 +153,7 @@ function applyModelUpdate(state: RPState, update: any, characterId: string): RPS
     next.events.push({ id: cryptoId(), description: update.event.slice(0,1000), createdAt: new Date().toISOString() });
     next.events = next.events.slice(-MAX_EVENTS);
   }
-  if (Array.isArray(update.memories)) {
-    for (const item of update.memories.slice(0,8)) {
-      if (!LAYERS.includes(item.layer) || typeof item.content !== "string" || !item.content.trim()) continue;
-      next.memories.push({ id: cryptoId(), layer: item.layer, content: item.content.trim().slice(0,1600), importance: Math.max(1,Math.min(5,Number(item.importance || 3))), confidence: Math.max(0,Math.min(1,Number(item.confidence ?? 0.8))), createdAt: new Date().toISOString() });
-    }
-    next.memories = next.memories.slice(-MAX_MEMORIES);
-  }
+  if (Array.isArray(update.memories)) addModelMemories(next, update.memories);
   const char = ensureCharacter(next, characterId);
   if (Number.isFinite(Number(update.timeAdvanceMinutes)) && Number(update.timeAdvanceMinutes) > 0) {
     advanceWorldClock(next.world, Number(update.timeAdvanceMinutes));
@@ -185,31 +179,34 @@ function applyModelUpdate(state: RPState, update: any, characterId: string): RPS
   next.characters[characterId] = char;
   return next;
 }
-function inferMemoryLayer(content: string): Layer {
-  const text = content.toLowerCase();
-  if (/\b(love|hate|trust|betray|relationship|married|dating|friendship|jealous|forgive|promised to|fell in love)\b/.test(text)) return "relationship";
-  if (/\b(world|kingdom|empire|village|city|guild|faction|magic system|ancient|history|prophecy|religion|culture|territory)\b/.test(text)) return "world_lore";
-  if (/\b(name is|is named|personality|appearance|height|hair|eyes|wears|occupation|background|born in|age is)\b/.test(text)) return "character";
-  if (/\b(always|never|prefers|favorite|allergic|fear of|goal is|wants to|needs to|cannot stand)\b/.test(text)) return "core";
-  if (/\b(discovered|revealed|learned that|realized|means that|is caused by|works by|rule is)\b/.test(text)) return "semantic";
-  if (/\b(then|after|before|yesterday|today|last night|arrived|left|met|fought|saved|lost|won|escaped|found)\b/.test(text)) return "story";
-  return "episodic";
+function normalizeMemoryContent(content: string): string {
+  return content.toLocaleLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
-function captureAutomaticMemory(state: RPState, requestedLayer: Layer, rawContent: string, importance = 2): void {
-  const content = String(rawContent || "").replace(/<rp_memory_update>[\s\S]*?<\/rp_memory_update>/gi, "").replace(/\s+/g, " ").trim();
-  if (content.length < 45 || /^(hi|hello|hey|ok|okay|thanks|thank you)[.! ]*$/i.test(content)) return;
-  const excerpt = content.slice(0, 900);
-  const layer = requestedLayer === "episodic" ? inferMemoryLayer(excerpt) : requestedLayer;
-  const fingerprint = excerpt.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim();
-  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
-  if (!exists) {
-    state.memories.push({ id: cryptoId(), layer, content: excerpt, importance, confidence: 0.65, createdAt: new Date().toISOString() });
-    state.memories = state.memories.slice(-MAX_MEMORIES);
+function validMemoryObservation(item: any): item is {layer: Layer; content: string; importance: number; confidence: number} {
+  if (!item || !LAYERS.includes(item.layer) || typeof item.content !== "string") return false;
+  const content = item.content.replace(/\s+/g, " ").trim();
+  if (content.length < 40 || content.length > 1200) return false;
+  if (/^(hi|hello|hey|ok|okay|thanks|thank you|maybe|perhaps)[.! ]*$/i.test(content)) return false;
+  const confidence = Number(item.confidence ?? 0);
+  const importance = Number(item.importance ?? 0);
+  return Number.isFinite(confidence) && confidence >= 0.75
+    && Number.isFinite(importance) && importance >= 3 && importance <= 5;
+}
+function addModelMemories(state: RPState, items: any[]): void {
+  for (const item of items.slice(0, 8)) {
+    if (!validMemoryObservation(item)) continue;
+    const content = item.content.replace(/\s+/g, " ").trim().slice(0, 1200);
+    const fingerprint = normalizeMemoryContent(content);
+    const duplicate = state.memories.some(memory => normalizeMemoryContent(memory.content) === fingerprint);
+    if (duplicate) continue;
+    state.memories.push({
+      id: cryptoId(), layer: item.layer, content,
+      importance: Math.round(Number(item.importance)),
+      confidence: Number(item.confidence),
+      createdAt: new Date().toISOString()
+    });
   }
-  state.queuedRemoteObservations = [...(state.queuedRemoteObservations || [])];
-  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
-  if (!queued) state.queuedRemoteObservations.push({ layer, content: excerpt, importance, confidence: 0.65 });
-  state.queuedRemoteObservations = state.queuedRemoteObservations.slice(-12);
+  state.memories = state.memories.slice(-MAX_MEMORIES);
 }
 function cryptoId(): string { return "rp_" + Math.random().toString(36).slice(2,12); }
 function stableHash(value: string): string {
@@ -312,8 +309,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(userMessage);
     this.lastUserMessage = userMessage;
-    // Automatically retain meaningful player turns as episodic memory.
-    captureAutomaticMemory(this.state, "episodic", "Player: " + userMessage.content, 2);
+    // Archive every turn remotely, but never turn raw chat text into a memory.
     this.state = evaluateRules(this.state, characterId);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
@@ -337,7 +333,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       "<rp_memory_update>{\"event\":\"brief confirmed event or omit\",\"timeAdvanceMinutes\":30,\"memories\":[{\"layer\":\"episodic\",\"content\":\"confirmed durable fact\",\"importance\":3,\"confidence\":0.9}],\"statePatch\":[{\"path\":\"character.level\",\"op\":\"increment\",\"value\":1,\"reason\":\"explicit level-up\}],\"proposedRules\":[]}</rp_memory_update>",
       "Allowed memory layers: " + LAYERS.join(", ") + ".",
       "Allowed state operations: set, increment, decrement, add, remove. Allowed state roots: character. and world.",
-      "Set timeAdvanceMinutes only when the story explicitly establishes elapsed in-world time; do not guess. Only update level, powers, stats, relationships, inventory, world date/time, or rules when the story explicitly establishes the change. Do not invent progress. New rules go into proposals and remain inactive until the user sends /rp approve.",
+      "Memory quality rules: store only durable facts, stable preferences, identity details, relationship changes, world canon, causal knowledge, and consequential events. Each memory must be one atomic fact, understandable without the chat transcript, with exact names and relevant time/context.",
+      "Never store greetings, filler, transient actions, speculative guesses, hypothetical events, duplicate facts, narration copied verbatim, or the whole player/character message. Do not infer consent, feelings, promises, or relationship changes unless explicitly established.",
+      "Use the correct layer. confidence must be at least 0.75 and importance 3-5. If uncertain, omit it. Prefer 1-3 high-quality facts over many weak ones. Keep facts concise but specific.",
+      "Set timeAdvanceMinutes only when elapsed in-world time is explicit; do not guess. Only patch state when the story explicitly establishes a change. New rules remain proposals until /rp approve.",
       "If no persistent update is warranted, do not emit a block."
     ].join("\n");
     if (!this.remoteEnabled()) {
@@ -364,8 +363,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
-    // Fallback capture keeps meaningful character turns even when the model omits the optional update tag.
-    captureAutomaticMemory(this.state, "episodic", "Character: " + (parsed.clean || botMessage.content || ""), 2);
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
@@ -374,10 +371,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
           externalMessageId: sessionId + ":assistant:" + String(botMessage.anonymizedId || this.currentBridgeTurnId),
           role: "assistant",
           content: parsed.clean || botMessage.content || "",
-          observations: [...(Array.isArray(parsed.update?.memories) ? parsed.update.memories : []), ...(this.state.queuedRemoteObservations || [])].slice(0,12)
+          observations: (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8)
         });
-        this.state.remoteStatus = "CONNECTED · assistant message archived · " + ((parsed.update?.memories?.length || 0) + (this.state.queuedRemoteObservations?.length || 0)) + " observation(s) submitted";
-        this.state.queuedRemoteObservations = [];
+        const acceptedForSubmission = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).length;
+        this.state.remoteStatus = "CONNECTED · assistant message archived · " + acceptedForSubmission + " validated memory observation(s) submitted";
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
