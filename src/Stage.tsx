@@ -187,27 +187,27 @@ function applyModelUpdate(state: RPState, update: any, characterId: string): RPS
 }
 function inferMemoryLayer(content: string): Layer {
   const text = content.toLowerCase();
-  if (/\\b(love|hate|trust|betray|relationship|married|dating|friendship|jealous|forgive|promised to|fell in love)\\b/.test(text)) return "relationship";
-  if (/\\b(world|kingdom|empire|village|city|guild|faction|magic system|ancient|history|prophecy|religion|culture|territory)\\b/.test(text)) return "world_lore";
-  if (/\\b(name is|is named|personality|appearance|height|hair|eyes|wears|occupation|background|born in|age is)\\b/.test(text)) return "character";
-  if (/\\b(always|never|prefers|favorite|allergic|fear of|goal is|wants to|needs to|cannot stand)\\b/.test(text)) return "core";
-  if (/\\b(discovered|revealed|learned that|realized|means that|is caused by|works by|rule is)\\b/.test(text)) return "semantic";
-  if (/\\b(then|after|before|yesterday|today|last night|arrived|left|met|fought|saved|lost|won|escaped|found)\\b/.test(text)) return "story";
+  if (/\b(love|hate|trust|betray|relationship|married|dating|friendship|jealous|forgive|promised to|fell in love)\b/.test(text)) return "relationship";
+  if (/\b(world|kingdom|empire|village|city|guild|faction|magic system|ancient|history|prophecy|religion|culture|territory)\b/.test(text)) return "world_lore";
+  if (/\b(name is|is named|personality|appearance|height|hair|eyes|wears|occupation|background|born in|age is)\b/.test(text)) return "character";
+  if (/\b(always|never|prefers|favorite|allergic|fear of|goal is|wants to|needs to|cannot stand)\b/.test(text)) return "core";
+  if (/\b(discovered|revealed|learned that|realized|means that|is caused by|works by|rule is)\b/.test(text)) return "semantic";
+  if (/\b(then|after|before|yesterday|today|last night|arrived|left|met|fought|saved|lost|won|escaped|found)\b/.test(text)) return "story";
   return "episodic";
 }
 function captureAutomaticMemory(state: RPState, requestedLayer: Layer, rawContent: string, importance = 2): void {
-  const content = String(rawContent || "").replace(/<rp_memory_update>[\\s\\S]*?<\\/rp_memory_update>/gi, "").replace(/\\s+/g, " ").trim();
+  const content = String(rawContent || "").replace(/<rp_memory_update>[\s\S]*?<\/rp_memory_update>/gi, "").replace(/\s+/g, " ").trim();
   if (content.length < 45 || /^(hi|hello|hey|ok|okay|thanks|thank you)[.! ]*$/i.test(content)) return;
   const excerpt = content.slice(0, 900);
   const layer = requestedLayer === "episodic" ? inferMemoryLayer(excerpt) : requestedLayer;
-  const fingerprint = excerpt.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim();
-  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  const fingerprint = excerpt.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim();
+  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
   if (!exists) {
     state.memories.push({ id: cryptoId(), layer, content: excerpt, importance, confidence: 0.65, createdAt: new Date().toISOString() });
     state.memories = state.memories.slice(-MAX_MEMORIES);
   }
   state.queuedRemoteObservations = [...(state.queuedRemoteObservations || [])];
-  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
   if (!queued) state.queuedRemoteObservations.push({ layer, content: excerpt, importance, confidence: 0.65 });
   state.queuedRemoteObservations = state.queuedRemoteObservations.slice(-12);
 }
