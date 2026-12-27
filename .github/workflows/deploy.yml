@@ -1,6 +1,7 @@
 name: Deploy Built Stage
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main  # Or any branch you use for releases
