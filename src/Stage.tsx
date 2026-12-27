@@ -290,7 +290,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
     const suppliedId = String(message.anonymizedId || "").trim();
-    const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + (suppliedId || Date.now() + ":" + stableHash(content));
+    const identity = suppliedId ? suppliedId + ":" + stableHash(content) : Date.now() + ":" + stableHash(content);
+    const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + identity;
     const existing = this.state.archiveQueue.find(item => item.externalMessageId === externalMessageId);
     if (existing) {
       if (observations?.length) existing.observations = observations;
@@ -304,13 +305,24 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     let archived = 0;
     while (queue.length) {
       const item = queue[0];
-      const result = await this.remoteRequest("/api/chub/turn/commit", {
+      const payload = {
         sessionId,
         externalMessageId: item.externalMessageId,
         role: item.role,
         content: item.content,
         ...(item.observations?.length ? { observations: item.observations } : {})
-      });
+      };
+      let result: any;
+      try {
+        result = await this.remoteRequest("/api/chub/turn/commit", payload);
+      } catch (error) {
+        // Chub can reuse anonymized IDs after an edit. Recover the queued item
+        // with a deterministic content-qualified ID instead of blocking the queue.
+        if (!/HTTP 409:.*Message ID replayed with different content/i.test(String((error as any)?.message || error))) throw error;
+        item.externalMessageId = item.externalMessageId + ":content:" + stableHash(item.content);
+        payload.externalMessageId = item.externalMessageId;
+        result = await this.remoteRequest("/api/chub/turn/commit", payload);
+      }
       if (Number.isFinite(Number(result.archivedMessages))) this.state.remoteArchivedMessages = Number(result.archivedMessages);
       if (Number.isFinite(Number(result.memoryCount))) this.state.remoteMemoryCount = Number(result.memoryCount);
       if (result.extraction) {
