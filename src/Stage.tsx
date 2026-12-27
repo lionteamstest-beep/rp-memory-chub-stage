@@ -186,17 +186,17 @@ function applyModelUpdate(state: RPState, update: any, characterId: string): RPS
   return next;
 }
 function captureAutomaticMemory(state: RPState, layer: Layer, rawContent: string, importance = 2): void {
-  const content = String(rawContent || "").replace(/<rp_memory_update>[\\s\\S]*?<\\/rp_memory_update>/gi, "").replace(/\\s+/g, " ").trim();
+  const content = String(rawContent || "").replace(/<rp_memory_update>[\s\S]*?<\/rp_memory_update>/gi, "").replace(/\s+/g, " ").trim();
   if (content.length < 45) return;
   const excerpt = content.slice(0, 900);
-  const fingerprint = excerpt.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim();
-  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  const fingerprint = excerpt.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim();
+  const exists = state.memories.some(memory => memory.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
   if (!exists) {
     state.memories.push({ id: cryptoId(), layer, content: excerpt, importance, confidence: 0.65, createdAt: new Date().toISOString() });
     state.memories = state.memories.slice(-MAX_MEMORIES);
   }
   state.queuedRemoteObservations = [...(state.queuedRemoteObservations || [])];
-  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
+  const queued = state.queuedRemoteObservations.some(item => item.content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").slice(0, 180).trim() === fingerprint);
   if (!queued) state.queuedRemoteObservations.push({ layer, content: excerpt, importance, confidence: 0.65 });
   state.queuedRemoteObservations = state.queuedRemoteObservations.slice(-12);
 }
