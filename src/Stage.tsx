@@ -21,6 +21,9 @@ type RPState = {
   remoteStatus?: string;
   queuedRemoteObservations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>;
   archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
+  remoteArchivedMessages?: number;
+  remoteMemoryCount?: number;
+  remoteExtractionStatus?: string;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
@@ -45,6 +48,9 @@ function initialState(worldName = "Untitled World"): RPState {
     events: [],
     bridgeSessionId: "",
     archiveQueue: [],
+    remoteArchivedMessages: 0,
+    remoteMemoryCount: 0,
+    remoteExtractionStatus: "Waiting for the first archived assistant turn",
   };
 }
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
@@ -298,13 +304,24 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     let archived = 0;
     while (queue.length) {
       const item = queue[0];
-      await this.remoteRequest("/api/chub/turn/commit", {
+      const result = await this.remoteRequest("/api/chub/turn/commit", {
         sessionId,
         externalMessageId: item.externalMessageId,
         role: item.role,
         content: item.content,
         ...(item.observations?.length ? { observations: item.observations } : {})
       });
+      if (Number.isFinite(Number(result.archivedMessages))) this.state.remoteArchivedMessages = Number(result.archivedMessages);
+      if (Number.isFinite(Number(result.memoryCount))) this.state.remoteMemoryCount = Number(result.memoryCount);
+      if (result.extraction) {
+        const x = result.extraction;
+        this.state.remoteExtractionStatus = x.status === "completed"
+          ? (Number(x.acceptedCount || 0) + " useful fact(s) accepted from " + Number(x.extractedCount || 0) + " extracted")
+          : x.status === "quota_wait" ? "Free daily extraction allowance reached; queued for next day"
+          : x.status === "idle" ? "No durable fact in this turn"
+          : x.status === "error" ? "Extraction retry queued: " + String(x.message || "temporary error")
+          : "Extraction: " + x.status;
+      }
       queue.shift();
       archived++;
     }
@@ -388,9 +405,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         const sessionId = await this.openRemoteSession(characterId);
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
+        if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
+        if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
         const archived = await this.flushArchiveQueue(sessionId);
-        this.state.remoteStatus = "CONNECTED · transcript sync active · " + archived + " message(s) synced · " + (memories.length ? memories.length + " memories retrieved" : "no accepted memories yet");
+        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
@@ -411,7 +430,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         const observations = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8);
         const archived = await this.flushArchiveQueue(sessionId);
         const acceptedForSubmission = observations.length;
-        this.state.remoteStatus = "CONNECTED · full transcript sync active · " + archived + " message(s) synced · " + acceptedForSubmission + " optional memory fact(s) submitted";
+        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
@@ -435,8 +454,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       <strong>RP Memory · Active</strong>
       <div>World: {this.state.world.name}</div>
       <div>In-world time: Y{this.state.world.year} M{this.state.world.month} D{this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
-      <div>Level: {character.level} · Powers: {character.powers?.length || 0} · Local structured memories: {this.state.memories.length}</div>
-      <div>Pending transcript sync: {this.state.archiveQueue?.length || 0} message(s)</div>
+      <div>Level: {character.level} · Powers: {character.powers?.length || 0}</div>
+      <div>Archived messages: {this.state.remoteArchivedMessages || 0} · Remote long-term memories: {this.state.remoteMemoryCount || 0}</div>
+      <div>Local state memories: {this.state.memories.length} · Pending transcript sync: {this.state.archiveQueue?.length || 0}</div>
+      <div>Memory extraction: {this.state.remoteExtractionStatus || "Waiting for archived turns"}</div>
       <div>Active rules: {this.state.rules.filter(r=>r.enabled).length} · Pending rule proposals: {this.state.pendingRules.length}</div>
       <div style={{fontSize:12,opacity:0.85,marginTop:4}}>Server: {this.state.remoteStatus || (this.remoteEnabled() ? "Not tested yet · send a message" : "Configuration missing")}</div>
       <small>Full transcript auto-archive is independent of optional memory extraction · Commands: /rp status · /rp approve</small>
