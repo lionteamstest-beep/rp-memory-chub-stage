@@ -300,7 +300,9 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(userMessage);
-    this.lastUserMessage = userMessage;\n    // Automatically retain meaningful player turns as episodic memory.\n    captureAutomaticMemory(this.state, "episodic", "Player: " + userMessage.content, 2);
+    this.lastUserMessage = userMessage;
+    // Automatically retain meaningful player turns as episodic memory.
+    captureAutomaticMemory(this.state, "episodic", "Player: " + userMessage.content, 2);
     this.state = evaluateRules(this.state, characterId);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
@@ -363,7 +365,9 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(botMessage);
-    const parsed = parseUpdate(botMessage.content || "");\n    // Fallback capture keeps meaningful character turns even when the model omits the optional update tag.\n    captureAutomaticMemory(this.state, "episodic", "Character: " + (parsed.clean || botMessage.content || ""), 2);
+    const parsed = parseUpdate(botMessage.content || "");
+    // Fallback capture keeps meaningful character turns even when the model omits the optional update tag.
+    captureAutomaticMemory(this.state, "episodic", "Character: " + (parsed.clean || botMessage.content || ""), 2);
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
