@@ -350,7 +350,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.lastUserMessage = userMessage;
     // Raw transcript archival is unconditional: queue the user's exact message before any optional memory extraction.
     this.state = evaluateRules(this.state, characterId);
-    if (this.remoteEnabled()) this.queueArchiveMessage("user", userMessage);
+    this.queueArchiveMessage("user", userMessage);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
     let systemMessage: string | null = null;
@@ -404,11 +404,12 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
+    this.queueArchiveMessage("assistant", botMessage,
+      (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8));
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
         const observations = (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8);
-        this.queueArchiveMessage("assistant", botMessage, observations);
         const archived = await this.flushArchiveQueue(sessionId);
         const acceptedForSubmission = observations.length;
         this.state.remoteStatus = "CONNECTED · full transcript sync active · " + archived + " message(s) synced · " + acceptedForSubmission + " optional memory fact(s) submitted";
