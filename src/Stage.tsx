@@ -307,20 +307,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
     let systemMessage: string | null = null;
-    if (command.startsWith("/rp remember ")) {
-      const fact = userMessage.content.trim().slice("/rp remember ".length).trim();
-      if (fact.length >= 8) {
-        const memory: Memory = { id: cryptoId(), layer: "episodic", content: fact.slice(0,1600), importance: 4, confidence: 1, createdAt: new Date().toISOString() };
-        this.state.memories.push(memory);
-        this.state.memories = this.state.memories.slice(-MAX_MEMORIES);
-        this.state.queuedRemoteObservations = [...(this.state.queuedRemoteObservations || []), { layer: "episodic", content: fact.slice(0,1600), importance: 4, confidence: 1 }].slice(-8);
-        modifiedMessage = "Continue the roleplay naturally. The player has explicitly saved a memory; do not treat the command as dialogue.";
-        systemMessage = "RP Memory: saved this fact to local memory. Remote sync will be checked after the response.";
-      } else {
-        modifiedMessage = "Continue the roleplay naturally without treating this command as story dialogue.";
-        systemMessage = "RP Memory: use /rp remember followed by a specific fact (at least 8 characters).";
-      }
-    } else if (command === "/rp approve") {
+    if (command === "/rp approve") {
       const approved = this.state.pendingRules.map(rule => ({ ...rule, enabled: true }));
       this.state.rules.push(...approved);
       this.state.pendingRules = [];
