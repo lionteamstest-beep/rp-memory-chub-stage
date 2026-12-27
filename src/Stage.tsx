@@ -280,6 +280,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private remoteEnabled(): boolean { return !!this.config.remoteMemoryToken; }
 
   private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
+    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
     const content = String(message.content || "");
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
@@ -386,7 +387,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (this.remoteEnabled()) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        this.currentBridgeTurnId = String(userMessage.anonymizedId || this.state.events.length + ":" + Date.now());
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
