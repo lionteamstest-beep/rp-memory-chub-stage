@@ -360,9 +360,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!this.remoteEnabled()) return "";
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
     const character = this.characters[characterId] || {};
-    const signature = [character.name, character.personality, character.scenario, character.description].join("|");
-    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
-    const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + (signature || characterId));
+    // Keep remote identities stable for the lifetime of this Chub chat.
+    // Character-card edits must update metadata, not create a conflicting session binding.
+    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId);
+    const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + characterId);
     const result = await this.remoteRequest("/api/chub/session/open", {
       externalSessionId: this.state.bridgeSessionId,
       storyId: remoteStoryId,
