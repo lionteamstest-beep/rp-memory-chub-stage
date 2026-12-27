@@ -154,7 +154,7 @@ async function processNextExtraction(env) {
   await env.DB.prepare(
     "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, " +
     "last_error=COALESCE(last_error,'Recovered abandoned extraction lease') " +
-    "WHERE status='processing' AND processed_at IS NOT NULL AND processed_at < datetime('now','-5 minutes')"
+    "WHERE status='processing' AND COALESCE(processed_at,created_at) < datetime('now','-5 minutes')"
   ).run();
   const pending = await env.DB.prepare(
     "SELECT * FROM memory_extraction_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1"
