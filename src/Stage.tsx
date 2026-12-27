@@ -18,6 +18,8 @@ type RPState = {
   ruleMatches: Record<string, boolean>;
   events: Array<{ id: string; description: string; createdAt: string }>;
   bridgeSessionId?: string;
+  remoteStoryId?: string;
+  remoteCharacterId?: string;
   remoteStatus?: string;
   queuedRemoteObservations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>;
   archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
@@ -290,7 +292,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
     const suppliedId = String(message.anonymizedId || "").trim();
-    const identity = suppliedId ? suppliedId + ":" + stableHash(content) : Date.now() + ":" + stableHash(content);
+    const identity = suppliedId ? suppliedId + ":content:" + stableHash(content) : Date.now() + ":" + stableHash(content);
     const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + identity;
     const existing = this.state.archiveQueue.find(item => item.externalMessageId === externalMessageId);
     if (existing) {
@@ -319,6 +321,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Chub can reuse anonymized IDs after an edit. Recover the queued item
         // with a deterministic content-qualified ID instead of blocking the queue.
         if (!/HTTP 409:.*Message ID replayed with different content/i.test(String((error as any)?.message || error))) throw error;
+        // New IDs already use this suffix; only legacy queued IDs need migration.
+        if (/:content:[a-z0-9]+$/.test(item.externalMessageId)) throw error;
         item.externalMessageId = item.externalMessageId + ":content:" + stableHash(item.content);
         payload.externalMessageId = item.externalMessageId;
         result = await this.remoteRequest("/api/chub/turn/commit", payload);
@@ -360,9 +364,15 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!this.remoteEnabled()) return "";
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
     const character = this.characters[characterId] || {};
-    const signature = [character.name, character.personality, character.scenario, character.description].join("|");
-    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
-    const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + (signature || characterId));
+    // Preserve the legacy identity once, then keep it stable across card metadata edits.
+    // This also keeps existing chats bound to the same remote session after the upgrade.
+    if (!this.state.remoteStoryId || !this.state.remoteCharacterId) {
+      const signature = [character.name, character.personality, character.scenario, character.description].join("|");
+      this.state.remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
+      this.state.remoteCharacterId = "chub_char_" + stableHash(this.state.remoteStoryId + "|" + (signature || characterId));
+    }
+    const remoteStoryId = this.state.remoteStoryId;
+    const remoteCharacterId = this.state.remoteCharacterId;
     const result = await this.remoteRequest("/api/chub/session/open", {
       externalSessionId: this.state.bridgeSessionId,
       storyId: remoteStoryId,

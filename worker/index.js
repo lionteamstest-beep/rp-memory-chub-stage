@@ -54,16 +54,21 @@ function queryTokens(query) {
   return Array.from(new Set((String(query || "").toLocaleLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).slice(0, 12)));
 }
 async function health(env) {
-  const [stories, characters, sessions, messages, memories, pending] = await Promise.all([
+  const [stories, characters, sessions, messages, memories, pending, extractionPending, extractionProcessing, extractionFailed] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM stories").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM characters").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM chub_sessions").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM messages").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM memories").first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE status='pending'").first()
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE status='pending'").first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE status='pending'").first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE status='processing'").first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE status='failed'").first()
   ]);
   return { ok: true, service: "RP-Memory Chub Bridge", database: "Cloudflare D1", retrievalMode: "lexical", counts: {
-    stories: stories.n, characters: characters.n, sessions: sessions.n, messages: messages.n, memories: memories.n, pendingCandidates: pending.n
+    stories: stories.n, characters: characters.n, sessions: sessions.n, messages: messages.n, memories: memories.n,
+    pendingCandidates: pending.n, extractionPending: extractionPending.n,
+    extractionProcessing: extractionProcessing.n, extractionFailed: extractionFailed.n
   }};
 }
 async function openSession(env, x) {
@@ -145,16 +150,29 @@ async function reserveAiBudget(env) {
 
 async function processNextExtraction(env) {
   if (!env.AI || typeof env.AI.run !== "function") return { status: "unavailable" };
+  // Recover jobs abandoned by a terminated Worker invocation.
+  await env.DB.prepare(
+    "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, " +
+    "last_error=COALESCE(last_error,'Recovered abandoned extraction lease') " +
+    "WHERE status='processing' AND COALESCE(processed_at,created_at) < datetime('now','-5 minutes')"
+  ).run();
   const pending = await env.DB.prepare(
     "SELECT * FROM memory_extraction_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1"
   ).first();
   if (!pending) return { status: "idle" };
-  if (!(await reserveAiBudget(env))) return { status: "quota_wait" };
+  // Claim before reserving quota so concurrent requests cannot waste the daily allowance.
   const job = await env.DB.prepare(
-    "UPDATE memory_extraction_jobs SET status='processing',attempts=attempts+1 " +
+    "UPDATE memory_extraction_jobs SET status='processing',attempts=attempts+1,processed_at=CURRENT_TIMESTAMP " +
     "WHERE id=? AND status='pending' RETURNING *"
   ).bind(pending.id).first();
   if (!job) return { status: "busy" };
+  if (!(await reserveAiBudget(env))) {
+    await env.DB.prepare(
+      "UPDATE memory_extraction_jobs SET status='pending',attempts=MAX(0,attempts-1),processed_at=NULL " +
+      "WHERE id=? AND status='processing'"
+    ).bind(job.id).run();
+    return { status: "quota_wait" };
+  }
 
   try {
     const rows = await env.DB.prepare(
