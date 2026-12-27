@@ -18,6 +18,8 @@ type RPState = {
   ruleMatches: Record<string, boolean>;
   events: Array<{ id: string; description: string; createdAt: string }>;
   bridgeSessionId?: string;
+  remoteStoryId?: string;
+  remoteCharacterId?: string;
   remoteStatus?: string;
   queuedRemoteObservations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>;
   archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
@@ -362,10 +364,15 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (!this.remoteEnabled()) return "";
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
     const character = this.characters[characterId] || {};
-    // Keep remote identities stable for the lifetime of this Chub chat.
-    // Character-card edits must update metadata, not create a conflicting session binding.
-    const remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId);
-    const remoteCharacterId = "chub_char_" + stableHash(remoteStoryId + "|" + characterId);
+    // Preserve the legacy identity once, then keep it stable across card metadata edits.
+    // This also keeps existing chats bound to the same remote session after the upgrade.
+    if (!this.state.remoteStoryId || !this.state.remoteCharacterId) {
+      const signature = [character.name, character.personality, character.scenario, character.description].join("|");
+      this.state.remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
+      this.state.remoteCharacterId = "chub_char_" + stableHash(this.state.remoteStoryId + "|" + (signature || characterId));
+    }
+    const remoteStoryId = this.state.remoteStoryId;
+    const remoteCharacterId = this.state.remoteCharacterId;
     const result = await this.remoteRequest("/api/chub/session/open", {
       externalSessionId: this.state.bridgeSessionId,
       storyId: remoteStoryId,
