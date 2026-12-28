@@ -1,10 +1,11 @@
 "use strict";
 
 import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
+import { parseExtractorJson } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261228.2";
+const WORKER_VERSION = "0.1.0-exp.20261228.3";
 
 function response(data, status, origin) {
   const headers = {
@@ -270,15 +271,6 @@ async function reserveAiBudget(env) {
     "WHERE requests<30 AND reserved_neurons+160<=4800 RETURNING requests"
   ).bind(day).first();
   return !!row;
-}
-
-export function parseExtractorJson(output) {
-  let text = String(output || "").trim();
-  text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  const first = text.indexOf("{");
-  const last = text.lastIndexOf("}");
-  if (first < 0 || last <= first) throw new Error("AI extractor output is incomplete JSON");
-  return JSON.parse(text.slice(first, last + 1));
 }
 
 async function processNextExtraction(env) {
