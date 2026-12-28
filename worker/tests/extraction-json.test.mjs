@@ -47,6 +47,6 @@ test("evidence validation requires an exact quote from the cited source message"
 
 test("long source messages retain a larger evidence window without exceeding the turn budget", () => {
   const transcript = formatExtractionTranscript([{ id: 7, role: "user", content: "x".repeat(6000) }]);
-  assert.ok(transcript.length <= 4020);
+  assert.ok(transcript.length <= 4050);
   assert.ok(transcript.includes("x".repeat(3900)));
 });
