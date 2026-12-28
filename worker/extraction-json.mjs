@@ -24,3 +24,12 @@ export function parseExtractorJson(output) {
   }
   throw new Error("AI extractor output is incomplete JSON");
 }
+
+export const EXTRACTION_TRANSCRIPT_SQL =
+  "SELECT role,content FROM messages WHERE conversation_id=? AND id<=? ORDER BY id DESC LIMIT 8";
+
+export function formatExtractionTranscript(rows) {
+  return [...rows].reverse().map(row =>
+    (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
+  ).join("\\n").slice(-2500);
+}
