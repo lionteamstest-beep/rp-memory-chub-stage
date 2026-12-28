@@ -524,10 +524,11 @@ async function commitMessage(env, x, ctx) {
     }
   }
   await env.DB.prepare("UPDATE chub_sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(sessionId).run();
-  const extraction = await queueExtraction(env, session, messageId);
-  // Background processing is opportunistic; turn/context also enforces freshness
-  // for the active conversation before the next model generation.
-  if (ctx && typeof ctx.waitUntil === "function") {
+  // One extraction job represents a completed turn: its source-bounded transcript
+  // contains both the player's message(s) and the character's reply. This avoids
+  // spending two AI calls per ordinary RP turn.
+  const extraction = role === "assistant" ? await queueExtraction(env, session, messageId) : null;
+  if (role === "assistant" && ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(drainExtractionQueue(env, 2).catch(error => {
       console.error("RP Memory background extraction failed:", String(error?.message || error));
     }));
