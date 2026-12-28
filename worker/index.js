@@ -309,6 +309,8 @@ async function commitMessage(env, x, ctx) {
   const role = x.role;
   const content = typeof x.content === "string" ? x.content : "";
   if (!externalMessageId || !["user","assistant"].includes(role) || !content.trim()) fail("externalMessageId, user/assistant role and content are required", 400);
+  // Message identifiers must remain inside the authenticated chat namespace.
+  if (!externalMessageId.startsWith(session.external_session_id + ":")) fail("Message ID is not scoped to this chat", 403);
   if (content.length > 100000) fail("Message too large", 413);
   const contentHash = await sha256(content);
   let saved = await env.DB.prepare("SELECT id,session_id,role,content_hash FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
@@ -340,10 +342,12 @@ async function commitMessage(env, x, ctx) {
       if (existing) { candidateIds.push(Number(existing.id)); continue; }
       const importance = Math.round(clamp(o.importance, 1, 5, 3));
       const confidence = clamp(o.confidence, 0, 1, 0.6);
-      const witnesses = Array.isArray(o.witnessIds) ? o.witnessIds.filter(v => typeof v === "string").slice(0, 50) : [session.character_id];
+      // The authenticated chat's character is the only allowed witness; clients
+      // cannot inject a wildcard or another character's POV into shared memory.
+      const witnesses = [session.character_id];
       const row = await env.DB.prepare(
         "INSERT INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,'pending')"
-      ).bind(session.story_id, session.character_id, session.conversation_id, o.layer, text, importance, confidence, JSON.stringify(witnesses.length ? witnesses : [session.character_id]), messageId).run();
+      ).bind(session.story_id, session.character_id, session.conversation_id, o.layer, text, importance, confidence, JSON.stringify(witnesses), messageId).run();
       candidateIds.push(Number(row.meta && row.meta.last_row_id || 0));
     }
   }
