@@ -453,6 +453,12 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
+        const activeSummary = String(context.activeSummary || "").trim().slice(0, 3200);
+        if (activeSummary) directions += "\n\n[RP MEMORY — ACTIVE CANONICAL PROFILE]\n" + activeSummary;
+        const graphRelations = Array.isArray(context.relations) ? context.relations.slice(0, 8) : [];
+        if (graphRelations.length) directions += "\n\n[RP MEMORY GRAPH — RELATIONSHIPS & TEMPORAL CANON]\n" + graphRelations.map((r: any) =>
+          "[" + String(r.status || "active") + (r.valid_from ? "; since " + r.valid_from : "") + (r.valid_to ? "; until " + r.valid_to : "") + "; confidence " + r.confidence + "] " + r.subject + " " + r.predicate + " " + r.object_value
+        ).join("\n") + "\nTreat conflicted relations as uncertain; never choose one as canon without new evidence."
         // Transcript sync runs after the model has answered, never on the critical prompt path.
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {

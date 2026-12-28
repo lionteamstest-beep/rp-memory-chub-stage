@@ -26,3 +26,14 @@ The D1 schema requires:
 - `auto_accept_memory_candidate` trigger with the thresholds documented above.
 
 Do not put the API token in this file or in source control.
+
+
+## Semantic and graph memory (migration 0003)
+
+- Accepted durable facts are embedded with Cloudflare Workers AI `@cf/baai/bge-m3` for multilingual semantic retrieval, with lexical overlap retained as a hybrid signal and a lexical-only fallback when embeddings are unavailable.
+- Core and character facts are treated as active memory; the server rebuilds a compact per-scope active summary while retaining the complete archival memory set.
+- Explicit entities, concepts and subject-predicate-object relations are stored with source-memory provenance and character POV witnesses. Contradictions are retained as `conflicted`; only an explicitly extracted correction supersedes a prior relation, preserving temporal history.
+- Embedding work has a separate bounded daily reservation (up to 3,000 estimated neurons and 300 requests). Existing memories are backfilled gradually in small batches.
+- Apply `0003_semantic_graph_memory.sql` before deploying this Worker revision. It is additive and does not delete existing messages or memories.
+
+Run pure architecture tests with `node --test worker/tests/*.test.mjs`.
