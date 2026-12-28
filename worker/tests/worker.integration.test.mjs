@@ -134,3 +134,35 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.ok(graphRecall.body.activeSummary.includes("silver compass"));
   sqlite.close();
 });
+
+test("context retrieval never waits for a slow background extraction",async()=>{
+  const sqlite=createDatabase();
+  let finishExtractor;
+  const background=[];
+  const env={DB:new D1Database(sqlite),AI:{async run(model,input){
+    if(model==="@cf/baai/bge-m3"){
+      const texts=Array.isArray(input.text)?input.text:[input.text];
+      return {shape:[texts.length,4],data:texts.map(embeddingFor)};
+    }
+    return new Promise(resolve=>{finishExtractor=()=>resolve({response:JSON.stringify({memories:[]}),usage:{neurons:1}});});
+  }}};
+  const token="c".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"slow-extractor-chat",clientToken:token,storyId:"slow-story",characterId:"slow-character",title:"Slow extraction",story:{title:"Slow extraction"},character:{name:"Mika"}});
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"slow-extractor-chat:user:1",role:"user",content:"Mika keeps a green notebook labelled ORBIT-73."},token);
+  const committed=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"slow-extractor-chat:assistant:1",role:"assistant",content:"Mika confirms the notebook is important."},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(committed.status,200);
+  for(let i=0;i<20&&!finishExtractor;i++) await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(typeof finishExtractor,"function","background extractor should have started");
+  const started=Date.now();
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where is the ORBIT-73 notebook?",limit:12},token);
+  const elapsed=Date.now()-started;
+  assert.equal(context.status,200);
+  assert.ok(elapsed<1000,"context retrieval must not wait for the unresolved extraction model call");
+  assert.equal(context.body.memoryFreshness.ready,false,"unprocessed facts must not be presented as fresh");
+  assert.ok(context.body.memoryFreshness.pending+context.body.memoryFreshness.processing>0);
+  finishExtractor();
+  await Promise.all(background);
+  sqlite.close();
+});
