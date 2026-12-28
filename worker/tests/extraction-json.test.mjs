@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseExtractorJson } from "../index.js";
+import { parseExtractorJson } from "../extraction-json.mjs";
 
 test("extractor accepts a valid JSON object", () => {
   assert.deepEqual(parseExtractorJson('{"memories":[]}'), { memories: [] });
@@ -12,6 +12,14 @@ test("extractor strips a JSON markdown fence", () => {
 
 test("extractor isolates a JSON object from surrounding model text", () => {
   assert.deepEqual(parseExtractorJson('Result:\n{"memories":[]}\nDone.'), { memories: [] });
+});
+
+
+test("extractor handles braces inside quoted strings and ignores trailing prose", () => {
+  const raw = String.raw`Preface
+{"memories":[{"content":"brace } inside text"}]}
+trailing }`;
+  assert.equal(parseExtractorJson(raw).memories[0].content, "brace } inside text");
 });
 
 test("extractor rejects truncated JSON instead of silently storing partial facts", () => {
