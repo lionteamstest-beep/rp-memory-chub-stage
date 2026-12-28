@@ -311,7 +311,7 @@ async function processNextExtraction(env) {
     ).bind(job.conversation_id).all();
     const transcript = (rows.results || []).reverse().map(row =>
       (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
-    ).join("\\n").slice(-2500);
+    ).join("\n").slice(-2500);
 
     const systemPrompt =
       "You are a long-term memory curator. Extract only explicit, durable, story-relevant facts from the transcript. " +
@@ -323,7 +323,7 @@ async function processNextExtraction(env) {
       "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\\"memories\\":[]}. " +
       "Output JSON only; escape quotes and newlines correctly.";
     const extractorModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-    const transcriptPrompt = "Character ID: " + job.character_id + "\\nRecent transcript:\\n" + transcript;
+    const transcriptPrompt = "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript;
     const readExtractorOutput = (response) => typeof response?.response === "string"
       ? response.response
       : response?.response && typeof response.response === "object"
