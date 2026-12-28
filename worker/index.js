@@ -1,11 +1,11 @@
 "use strict";
 
 import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
-import { parseExtractorJson } from "./extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261228.3";
+const WORKER_VERSION = "0.1.0-exp.20261228.4";
 
 function response(data, status, origin) {
   const headers = {
@@ -299,11 +299,9 @@ async function processNextExtraction(env) {
 
   try {
     const rows = await env.DB.prepare(
-      "SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 8"
-    ).bind(job.conversation_id).all();
-    const transcript = (rows.results || []).reverse().map(row =>
-      (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
-    ).join("\n").slice(-2500);
+      EXTRACTION_TRANSCRIPT_SQL
+    ).bind(job.conversation_id, job.source_message_id).all();
+    const transcript = formatExtractionTranscript(rows.results || []);
 
     const systemPrompt =
       "You are a long-term memory curator. Extract only explicit, durable, story-relevant facts from the transcript. " +
