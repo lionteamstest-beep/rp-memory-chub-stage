@@ -33,3 +33,11 @@ export function formatExtractionTranscript(rows) {
     "[MESSAGE_ID=" + Number(row.id || 0) + "][" + (row.role === "assistant" ? "CHARACTER" : "PLAYER") + "]: " + String(row.content || "").slice(0, 1800)
   ).join("\n").slice(-9000);
 }
+
+export function hasExactEvidence(item, rows) {
+  const messageId = Number(item?.evidenceMessageId);
+  const quote = String(item?.evidenceQuote || "").trim();
+  if (!Number.isSafeInteger(messageId) || messageId <= 0 || quote.length < 12) return false;
+  const source = (Array.isArray(rows) ? rows : []).find(row => Number(row.id) === messageId);
+  return !!source && String(source.content || "").includes(quote);
+}
