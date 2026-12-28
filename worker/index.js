@@ -342,7 +342,8 @@ async function processNextExtraction(env) {
     } catch (firstError) {
       // Retry once with a deliberately smaller schema instead of permanently
       // failing the extraction job on a truncated or malformed first response.
-      const retryPrompt = "Extract at most 3 explicit durable facts from this transcript. Return ONLY valid compact JSON in exactly this shape: {\\"memories\\":[{\\"layer\\":\\"character|relationship|story|semantic|episodic|world_lore|core\\",\\"content\\":\\"one concise standalone fact\\",\\"importance\\":3,\\"confidence\\":0.9,\\"entities\\":[],\\"concepts\\":[],\\"relations\\":[]}]} . No markdown, no explanation, escape all quotation marks and newlines correctly. If no durable facts, return {\\"memories\\":[]}.\n" + transcriptPrompt;
+      const retrySchema = JSON.stringify({ memories: [{ layer: "character|relationship|story|semantic|episodic|world_lore|core", content: "one concise standalone fact", importance: 3, confidence: 0.9, entities: [], concepts: [], relations: [] }] });
+      const retryPrompt = "Extract at most 3 explicit durable facts from this transcript. Return ONLY valid compact JSON in exactly this shape: " + retrySchema + ". No markdown or explanation. Escape quotation marks and newlines correctly. If no durable facts, return " + JSON.stringify({ memories: [] }) + ".\\n" + transcriptPrompt;
       result = await env.AI.run(extractorModel, {
         messages: [
           { role: "system", content: "You output syntactically valid JSON only. Never truncate a JSON string. Keep the response concise." },
