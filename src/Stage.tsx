@@ -32,7 +32,7 @@ type RPState = {
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
-type InitState = { initializedAt: string; worldName: string };
+type InitState = { initializedAt: string; worldName: string; bridgeSessionId?: string; remoteAccessToken?: string; remoteStoryId?: string; remoteCharacterId?: string };
 type ChatState = { note?: string };
 type MessageState = RPState;
 
@@ -279,16 +279,28 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.initial = data.initState || null;
   }
 
+  private ensureChatIdentity(): void {
+    const init = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
+    if (!init.bridgeSessionId) init.bridgeSessionId = "chub_" + cryptoId();
+    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = secureSessionToken();
+    if (!init.remoteStoryId) init.remoteStoryId = "chub_story_" + cryptoId();
+    if (!init.remoteCharacterId) init.remoteCharacterId = "chub_char_" + cryptoId();
+    this.initial = init;
+    this.state.bridgeSessionId = init.bridgeSessionId;
+    this.state.remoteAccessToken = init.remoteAccessToken;
+    this.state.remoteStoryId = init.remoteStoryId;
+    this.state.remoteCharacterId = init.remoteCharacterId;
+  }
+
   async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
-    // Canonical local state is deliberately scoped to Chub's persisted chat/branch messageState.
-    // Do not sync the whole RPState through user-wide storage: that can leak one story into another.
-    const initState = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
-    this.initial = initState;
-    return { success: true, error: null, initState, chatState: null, messageState: this.state };
+    // Initialization State is persisted once per chat, across reloads and branches.
+    this.ensureChatIdentity();
+    return { success: true, error: null, initState: this.initial, chatState: null, messageState: this.state };
   }
 
   async setState(state: MessageState): Promise<void> {
     if (state && state.schemaVersion === 1) this.state = clone(state);
+    this.ensureChatIdentity();
   }
 
   private targetCharacter(message: Message): string {
@@ -304,7 +316,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private remoteEnabled(): boolean { return true; }
 
   private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
-    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
+    this.ensureChatIdentity();
     const content = String(message.content || "");
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
@@ -384,17 +396,14 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   private async openRemoteSession(characterId: string): Promise<string> {
-    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
-    if (!this.state.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(this.state.remoteAccessToken)) this.state.remoteAccessToken = secureSessionToken();
+    this.ensureChatIdentity();
     const character = this.characters[characterId] || {};
     // Preserve the legacy identity once, then keep it stable across card metadata edits.
     // This also keeps existing chats bound to the same remote session after the upgrade.
     // New chats receive independent 128-bit random namespace IDs. Existing IDs are
     // preserved so previously archived sessions remain attached and are never orphaned.
-    if (!this.state.remoteStoryId) this.state.remoteStoryId = "chub_story_" + cryptoId();
-    if (!this.state.remoteCharacterId) this.state.remoteCharacterId = "chub_char_" + cryptoId();
-    const remoteStoryId = this.state.remoteStoryId;
-    const remoteCharacterId = this.state.remoteCharacterId;
+    const remoteStoryId = this.state.remoteStoryId!;
+    const remoteCharacterId = this.state.remoteCharacterId!;
     try {
       const result = await this.remoteRequest("/api/chub/session/open", {
         externalSessionId: this.state.bridgeSessionId,
@@ -417,6 +426,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    this.ensureChatIdentity();
     const characterId = this.targetCharacter(userMessage);
     this.lastUserMessage = userMessage;
     // Raw transcript archival is unconditional: queue the user's exact message before any optional memory extraction.
@@ -504,6 +514,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    this.ensureChatIdentity();
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
     this.queueArchiveMessage("assistant", botMessage,
