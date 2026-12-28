@@ -124,5 +124,7 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(relationRows[0].valid_to,"Year 2");
   assert.equal(relationRows[2].status,"active");
   assert.equal(relationRows[2].object_value,"silver compass");
+  const graphRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"Which compass does Mira own?",limit:12},tokenA);
+  assert.ok(graphRecall.body.relations.some(relation=>relation.object_value==="silver compass"&&relation.status==="active"));
   sqlite.close();
 });

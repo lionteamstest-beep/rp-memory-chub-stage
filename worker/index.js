@@ -147,7 +147,8 @@ async function refreshActiveSummary(env, storyId, characterId) {
   const memories=rows.results||[], summary=buildActiveSummary(memories,3200);
   await env.DB.prepare("INSERT INTO memory_summaries(story_id,character_id,summary,source_memory_count,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(story_id,character_id) DO UPDATE SET summary=excluded.summary,source_memory_count=excluded.source_memory_count,updated_at=CURRENT_TIMESTAMP").bind(storyId,characterId,summary,memories.length).run();
   return summary;
-}async function health(env) {
+}
+async function health(env) {
   const [stories, characters, sessions, messages, memories, pending, extractionPending, extractionProcessing, extractionFailed] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM stories").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM characters").first(),
@@ -159,7 +160,7 @@ async function refreshActiveSummary(env, storyId, characterId) {
     env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE status='processing'").first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE status='failed'").first()
   ]);
-  return { ok: true, service: "RP-Memory Chub Bridge", database: "Cloudflare D1", retrievalMode: "lexical", counts: {
+  return { ok: true, service: "RP-Memory Chub Bridge", database: "Cloudflare D1", retrievalMode: "hybrid-vector+lexical+graph with lexical fallback", counts: {
     stories: stories.n, characters: characters.n, sessions: sessions.n, messages: messages.n, memories: memories.n,
     pendingCandidates: pending.n, extractionPending: extractionPending.n,
     extractionProcessing: extractionProcessing.n, extractionFailed: extractionFailed.n
