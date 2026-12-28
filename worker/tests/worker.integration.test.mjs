@@ -168,3 +168,48 @@ test("context retrieval never waits for a slow background extraction",async()=>{
   await Promise.all(contextBackground);
   sqlite.close();
 });
+
+test("session resume preserves transcript and long-term recall after refresh",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="d".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"resume-chat",clientToken:token,storyId:"resume-story",characterId:"resume-character",title:"Resume test",story:{title:"Resume test"},character:{name:"Mira"}});
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  for(const [role,id,content] of [
+    ["user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive."],
+    ["assistant","1","The compass is now part of the established story."]
+  ]){
+    const jobs=[],ctx={waitUntil(promise){jobs.push(promise);}};
+    const result=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"resume-chat:"+role+":"+id,role,content},token,ctx);
+    assert.equal(result.status,200);
+    await Promise.all(jobs);
+  }
+  const resumed=await call(env,"/api/chub/session/open",{externalSessionId:"resume-chat",clientToken:token,storyId:"resume-story",characterId:"resume-character",title:"Resume test",story:{title:"Resume test"},character:{name:"Mira"}});
+  assert.equal(resumed.status,201);
+  assert.equal(resumed.body.resumed,true);
+  assert.equal(resumed.body.id,sessionId);
+  const rows=await sqlite.prepare("SELECT role,content FROM messages WHERE session_id=? ORDER BY id").all(sessionId);
+  assert.equal(rows.length,2,"refresh must not duplicate or lose transcript messages");
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where does Mira's obsidian compass point?",limit:12},token);
+  assert.ok(context.body.memories.some(memory=>memory.content.includes("drowned archive")));
+  sqlite.close();
+});
+
+test("daily extraction quota defers work without losing jobs or blocking retrieval",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="e".repeat(64),day=new Date().toISOString().slice(0,10);
+  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,30,4800,0);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"quota-chat",clientToken:token,storyId:"quota-story",characterId:"quota-character",title:"Quota test",story:{title:"Quota test"},character:{name:"Mira"}});
+  const sessionId=opened.body.id;
+  await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:user:1",role:"user",content:"Mira permanently owns a silver compass."},token);
+  const background=[],committed=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:assistant:1",role:"assistant",content:"Mira confirms the silver compass is hers."},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(committed.status,200);
+  await Promise.all(background);
+  const job=sqlite.prepare("SELECT status,attempts FROM memory_extraction_jobs WHERE conversation_id=(SELECT conversation_id FROM chub_sessions WHERE id=?)").get(sessionId);
+  assert.equal(job.status,"pending");
+  assert.equal(job.attempts,0,"quota wait must release the lease without burning retries");
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"What compass does Mira own?",limit:12},token);
+  assert.equal(context.status,200);
+  assert.equal(context.body.memoryFreshness.ready,false);
+  sqlite.close();
+});
