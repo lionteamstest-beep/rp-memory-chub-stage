@@ -213,3 +213,26 @@ test("daily extraction quota defers work without losing jobs or blocking retriev
   assert.equal(context.body.memoryFreshness.ready,false);
   sqlite.close();
 });
+
+test("context reads globally backfill embeddings for existing memories across characters",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="f".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"embedding-backfill-chat",clientToken:token,storyId:"active-story",characterId:"active-character",title:"Backfill test",story:{title:"Backfill test"},character:{name:"Mika"}});
+  assert.equal(opened.status,201);
+  for(const [story,character,content] of [
+    ["old-story-A","old-character-A","Mira owns a brass compass."],
+    ["old-story-B","old-character-B","Ren keeps a blue map."],
+    ["old-story-C","old-character-C","Kaito guards the northern gate."]
+  ]){
+    sqlite.prepare("INSERT INTO stories(id,title) VALUES(?,?)").run(story,story);
+    sqlite.prepare("INSERT INTO characters(id,story_id,name) VALUES(?,?,?)").run(character,story,character);
+    sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json) VALUES(?,?,?,?,?,?,?)").run(story,character,"character",content,4,0.95,JSON.stringify([character]));
+  }
+  const background=[];
+  const context=await call(env,"/api/chub/turn/context",{sessionId:opened.body.id,query:"What is known about Mika?",limit:8},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(context.status,200);
+  await Promise.all(background);
+  const count=sqlite.prepare("SELECT COUNT(*) AS n FROM memories WHERE embedding_json IS NOT NULL").get().n;
+  assert.equal(count,3,"background backfill should embed existing records across unrelated character scopes");
+  sqlite.close();
+});
