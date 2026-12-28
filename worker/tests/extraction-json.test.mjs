@@ -44,3 +44,9 @@ test("evidence validation requires an exact quote from the cited source message"
   assert.equal(hasExactEvidence({ evidenceMessageId: 41, evidenceQuote: "Mika was given a green notebook" }, rows), false);
   assert.equal(hasExactEvidence({ evidenceMessageId: 99, evidenceQuote: "green notebook labeled ORBIT-73" }, rows), false);
 });
+
+test("long source messages retain a larger evidence window without exceeding the turn budget", () => {
+  const transcript = formatExtractionTranscript([{ id: 7, role: "user", content: "x".repeat(6000) }]);
+  assert.ok(transcript.length <= 4020);
+  assert.ok(transcript.includes("x".repeat(3900)));
+});
