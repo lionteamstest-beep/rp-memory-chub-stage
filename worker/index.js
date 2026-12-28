@@ -282,7 +282,7 @@ async function processNextExtraction(env, conversationId = null) {
     "WHERE status='processing' AND COALESCE(processed_at,created_at) < datetime('now','-5 minutes')"
   ).run();
   const pending = await env.DB.prepare(
-    "SELECT * FROM memory_extraction_jobs WHERE status='pending' AND (? IS NULL OR conversation_id=?) ORDER BY source_message_id DESC LIMIT 1"
+    "SELECT * FROM memory_extraction_jobs WHERE status='pending' AND (processed_at IS NULL OR processed_at<=datetime('now','-1 minute')) AND (? IS NULL OR conversation_id=?) ORDER BY source_message_id DESC LIMIT 1"
   ).bind(conversationId, conversationId).first();
   if (!pending) return { status: "idle" };
   const job = await env.DB.prepare(
@@ -415,7 +415,7 @@ async function processNextExtraction(env, conversationId = null) {
           if (vector?.length) await env.DB.prepare(
             "UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?"
           ).bind(JSON.stringify(vector), "@cf/baai/bge-m3", memoryId).run();
-          await persistGraphFacts(env, { storyId: job.story_id, characterId: job.character_id }, memoryId, job.source_message_id, item);
+          await persistGraphFacts(env, { storyId: job.story_id, characterId: job.character_id }, memoryId, item.evidenceMessageId, item);
           knownMemories.push({ id: memoryId, layer: item.layer, content, embedding_json: vector?.length ? JSON.stringify(vector) : null });
         }
       }
