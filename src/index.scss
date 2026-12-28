@@ -3,16 +3,23 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  color-scheme: dark;
 }
 
-// Ensure that everything is transparent,
-// so that the chat page can be seen through the stage
-* {
-  background-color: transparent !important;
-  overflow: hidden !important;
+*, *::before, *::after {
+  box-sizing: border-box;
 }
 
 html, body, #root {
   margin: 0;
   padding: 0;
+  width: 100%;
+  min-height: 100%;
+  background: transparent;
+}
+
+/* Keep the host chat visible around the Stage, but never override the
+   Stage's own panel colors or clip its content. */
+body {
+  overflow: visible;
 }
