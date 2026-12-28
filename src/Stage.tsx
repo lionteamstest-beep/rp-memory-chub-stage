@@ -19,6 +19,7 @@ type RPState = {
   events: Array<{ id: string; description: string; createdAt: string }>;
   bridgeSessionId?: string;
   remoteAccessToken?: string;
+  remoteMigrationNotice?: string;
   remoteStoryId?: string;
   remoteCharacterId?: string;
   remoteStatus?: string;
@@ -374,7 +375,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   private async openRemoteSession(characterId: string): Promise<string> {
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
-    if (!this.state.remoteAccessToken) this.state.remoteAccessToken = secureSessionToken();
+    if (!this.state.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(this.state.remoteAccessToken)) this.state.remoteAccessToken = secureSessionToken();
     const character = this.characters[characterId] || {};
     // Preserve the legacy identity once, then keep it stable across card metadata edits.
     // This also keeps existing chats bound to the same remote session after the upgrade.
@@ -385,16 +386,25 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     }
     const remoteStoryId = this.state.remoteStoryId;
     const remoteCharacterId = this.state.remoteCharacterId;
-    const result = await this.remoteRequest("/api/chub/session/open", {
-      externalSessionId: this.state.bridgeSessionId,
-      clientToken: this.state.remoteAccessToken,
-      storyId: remoteStoryId,
-      characterId: remoteCharacterId,
-      title: this.state.world.name,
-      story: { title: this.state.world.name, description: character.scenario || "", genre: "Roleplay", setting: character.description || "" },
-      character: { name: character.name || "Chub character", description: [character.personality, character.description, character.scenario].filter(Boolean).join("\n") }
-    });
-    return result.id;
+    try {
+      const result = await this.remoteRequest("/api/chub/session/open", {
+        externalSessionId: this.state.bridgeSessionId,
+        clientToken: this.state.remoteAccessToken,
+        storyId: remoteStoryId,
+        characterId: remoteCharacterId,
+        title: this.state.world.name,
+        story: { title: this.state.world.name, description: character.scenario || "", genre: "Roleplay", setting: character.description || "" },
+        character: { name: character.name || "Chub character", description: [character.personality, character.description, character.scenario].filter(Boolean).join("\n") }
+      });
+      return result.id;
+    } catch (error) {
+      if (!/HTTP 401/.test(String((error as any)?.message || error))) throw error;
+      this.state.bridgeSessionId = "chub_" + cryptoId();
+      this.state.remoteStoryId = undefined;
+      this.state.remoteCharacterId = undefined;
+      this.state.remoteMigrationNotice = "A new private server session was created; older remote history was not unlocked.";
+      return this.openRemoteSession(characterId);
+    }
   }
 
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
@@ -441,7 +451,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
         await this.flushArchiveQueue(sessionId);
-        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
+        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
@@ -460,7 +470,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       try {
         const sessionId = await this.openRemoteSession(characterId);
         await this.flushArchiveQueue(sessionId);
-        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus;
+        this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
         console.warn("RP Memory remote archival failed; Chub messageState remains the local fallback.", error);
