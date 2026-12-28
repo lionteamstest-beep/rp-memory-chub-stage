@@ -31,5 +31,5 @@ export const EXTRACTION_TRANSCRIPT_SQL =
 export function formatExtractionTranscript(rows) {
   return [...rows].reverse().map(row =>
     (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
-  ).join("\\n").slice(-2500);
+  ).join("\n").slice(-2500);
 }
