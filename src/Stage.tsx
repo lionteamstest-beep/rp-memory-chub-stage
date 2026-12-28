@@ -461,7 +461,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
         if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
           directions += "\n\n[RP MEMORY FRESHNESS WARNING] Some recent transcript messages or extraction jobs are still syncing. Do not assume unprocessed details are remembered; rely only on visible current-chat evidence and previously verified canonical memories. If a past detail is absent, say you are unsure rather than inventing it.";
-          this.state.remoteExtractionStatus = "Memory sync incomplete · " + (hasLocalBacklog ? this.state.archiveQueue.length + " transcript message(s) queued · " : "") + Number(context.memoryFreshness?.pending || 0) + " extraction pending · " + Number(context.memoryFreshness?.processing || 0) + " processing · " + Number(context.memoryFreshness?.failedRecent || 0) + " recent failed";
+          this.state.remoteExtractionStatus = "Memory sync incomplete · " + (hasLocalBacklog ? (this.state.archiveQueue || []).length + " transcript message(s) queued · " : "") + Number(context.memoryFreshness?.pending || 0) + " extraction pending · " + Number(context.memoryFreshness?.processing || 0) + " processing · " + Number(context.memoryFreshness?.failedRecent || 0) + " recent failed";
         } else if (context.memoryFreshness) {
           this.state.remoteExtractionStatus = "Memory up to date · " + Number(context.memoryFreshness.processed || 0) + " extraction job(s) processed";
         }
