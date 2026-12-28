@@ -310,7 +310,8 @@ async function processNextExtraction(env, conversationId = null) {
       "evidenceQuote must be an exact contiguous quote copied from one source message, and evidenceMessageId must be that message's numeric ID shown in the transcript. " +
       "Optional fields: entities, concepts, relations. Use at most 4 atomic facts. Keep each content concise and standalone. " +
       "Allowed layers: core, character, relationship, story, semantic, episodic, world_lore. " +
-      "Do not infer hidden relationships, causes, promises, ownership, history, or outcomes. Preserve who said or knows each fact. " +
+      "Every content claim must be directly entailed by its exact evidenceQuote. Never add an origin, cause, owner, promise, date, relationship, physical detail, or outcome absent from that quote. " +
+      "If the quote does not fully support the standalone fact, omit it. Preserve who said or knows each fact. " +
       "Exclude greetings, filler, transient gestures, atmosphere, guesses, hypotheticals, unconfirmed claims, OOC text and real-world personal details. " +
       "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\"memories\":[]}. " +
       "Output JSON only; escape quotes and newlines correctly.";
