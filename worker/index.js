@@ -34,14 +34,37 @@ async function sha256(value) {
 async function authorized(request, env) {
   const expected = String(env.RP_CHUB_API_TOKEN || "");
   if (!expected) fail("Bridge is not configured", 503);
-  const header = request.headers.get("authorization") || "";
-  const supplied = header.replace(/^Bearer\s+/i, "");
+  const supplied = String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   if (!supplied || supplied.length > 512) fail("Unauthorized", 401);
-  const a = await sha256(expected);
-  const b = await sha256(supplied);
-  let diff = 0;
+  const a = await sha256(expected), b = await sha256(supplied);
+  let diff = supplied.length ^ expected.length;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  if (diff !== 0 || supplied.length !== expected.length) fail("Unauthorized", 401);
+  if (diff !== 0) fail("Unauthorized", 401);
+}
+function bearer(request) {
+  return String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+}
+async function rateLimitBootstrap(request, env) {
+  const ipHash = await sha256(request.headers.get("cf-connecting-ip") || "unknown");
+  const window = new Date().toISOString().slice(0, 13);
+  const row = await env.DB.prepare(
+    "INSERT INTO chub_bootstrap_limits(ip_hash,window_start,request_count) VALUES(?,?,1) " +
+    "ON CONFLICT(ip_hash) DO UPDATE SET request_count=CASE WHEN window_start=? THEN request_count+1 ELSE 1 END,window_start=? RETURNING request_count"
+  ).bind(ipHash, window, window, window).first();
+  if (Number(row?.request_count || 0) > 40) fail("Too many new sessions from this network; try again later", 429);
+}
+async function authorizeSession(request, env, x) {
+  const sessionId = clean(x?.sessionId, 300);
+  const token = bearer(request);
+  if (!sessionId || !/^[a-f0-9]{64}$/i.test(token)) fail("Unauthorized", 401);
+  const tokenHash = await sha256(token);
+  const window = new Date().toISOString().slice(0, 16);
+  const row = await env.DB.prepare(
+    "UPDATE chub_sessions SET request_count=CASE WHEN request_window=? THEN request_count+1 ELSE 1 END,request_window=? " +
+    "WHERE id=? AND access_token_hash=? RETURNING request_count"
+  ).bind(window, window, sessionId, tokenHash).first();
+  if (!row) fail("Unauthorized", 401);
+  if (Number(row.request_count || 0) > 90) fail("Session request limit reached; retry next minute", 429);
 }
 async function readJson(request) {
   const length = Number(request.headers.get("content-length") || 0);
@@ -71,16 +94,30 @@ async function health(env) {
     extractionProcessing: extractionProcessing.n, extractionFailed: extractionFailed.n
   }};
 }
-async function openSession(env, x) {
+async function openSession(request, env, x) {
   const externalSessionId = clean(x.externalSessionId, 240);
   const storyId = clean(x.storyId, 240);
   const characterId = clean(x.characterId, 240);
   if (!externalSessionId || !storyId || !characterId) fail("externalSessionId, storyId and characterId are required", 400);
+  const clientToken = clean(x.clientToken, 128);
+  if (!/^[a-f0-9]{64}$/i.test(clientToken)) fail("A 256-bit client session credential is required", 400);
+  const clientTokenHash = await sha256(clientToken);
   const old = await env.DB.prepare("SELECT * FROM chub_sessions WHERE external_session_id=?").bind(externalSessionId).first();
   if (old) {
     if (old.story_id !== storyId || old.character_id !== characterId) fail("External session is already bound to another story/character", 409);
+    if (old.access_token_hash) {
+      const stored = String(old.access_token_hash);
+      let diff = stored.length ^ clientTokenHash.length;
+      for (let i = 0; i < Math.min(stored.length, clientTokenHash.length); i++) diff |= stored.charCodeAt(i) ^ clientTokenHash.charCodeAt(i);
+      if (diff !== 0) fail("Unauthorized", 401);
+    } else {
+      await authorized(request, env);
+      await env.DB.prepare("UPDATE chub_sessions SET access_token_hash=? WHERE id=? AND access_token_hash IS NULL")
+        .bind(clientTokenHash, old.id).run();
+    }
     return { id: old.id, storyId: old.story_id, characterId: old.character_id, resumed: true };
   }
+  await rateLimitBootstrap(request, env);
   const story = x.story && typeof x.story === "object" ? x.story : {};
   const character = x.character && typeof x.character === "object" ? x.character : {};
   const existingStory = await env.DB.prepare("SELECT id FROM stories WHERE id=?").bind(storyId).first();
@@ -99,8 +136,8 @@ async function openSession(env, x) {
   const conversationId = "conv_" + suffix;
   await env.DB.prepare("INSERT OR IGNORE INTO conversations(id,story_id,character_id,title) VALUES(?,?,?,?)")
     .bind(conversationId, storyId, characterId, clean(x.title || "Chub session", 500)).run();
-  await env.DB.prepare("INSERT OR IGNORE INTO chub_sessions(id,external_session_id,story_id,character_id,conversation_id) VALUES(?,?,?,?,?)")
-    .bind(sessionId, externalSessionId, storyId, characterId, conversationId).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO chub_sessions(id,external_session_id,story_id,character_id,conversation_id,access_token_hash) VALUES(?,?,?,?,?,?)")
+    .bind(sessionId, externalSessionId, storyId, characterId, conversationId, clientTokenHash).run();
   const saved = await env.DB.prepare("SELECT * FROM chub_sessions WHERE external_session_id=?").bind(externalSessionId).first();
   if (!saved || saved.story_id !== storyId || saved.character_id !== characterId) fail("Session binding conflict", 409);
   return { id: saved.id, storyId: saved.story_id, characterId: saved.character_id, resumed: false };
@@ -363,15 +400,17 @@ async function handle(request, env) {
   const path = url.pathname;
   if (request.method === "OPTIONS") return response({}, 204, request.headers.get("origin"));
   if (request.method === "GET" && path === "/api/health") return response(await health(env), 200);
-  if (path.startsWith("/api/")) await authorized(request, env);
   if (request.method === "POST") {
     const x = await readJson(request);
-    if (path === "/api/chub/session/open") return response(await openSession(env, x), 201);
+    if (path === "/api/chub/session/open") return response(await openSession(request, env, x), 201);
+    if (path.startsWith("/api/chub/")) await authorizeSession(request, env, x);
+    else if (path.startsWith("/api/")) await authorized(request, env);
     if (path === "/api/chub/turn/context") return response(await retrieveContext(env, x), 200);
     if (path === "/api/chub/turn/commit") return response(await commitMessage(env, x), 200);
     if (path === "/api/memory-candidates/accept") return response(await reviewCandidate(env, x, "accepted"), 200);
     if (path === "/api/memory-candidates/reject") return response(await reviewCandidate(env, x, "rejected"), 200);
   }
+  if (request.method === "GET" && path.startsWith("/api/")) await authorized(request, env);
   if (request.method === "GET" && path === "/api/memory-candidates") return response(await listCandidates(env, url), 200);
   if (request.method === "GET" && path === "/api/memories") return response(await listMemories(env, url), 200);
   return response({ error: "Not found" }, 404);
