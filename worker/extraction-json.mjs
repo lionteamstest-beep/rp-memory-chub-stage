@@ -30,8 +30,8 @@ export const EXTRACTION_TRANSCRIPT_SQL =
 
 export function formatExtractionTranscript(rows) {
   return [...rows].reverse().map(row =>
-    "[MESSAGE_ID=" + Number(row.id || 0) + "][" + (row.role === "assistant" ? "CHARACTER" : "PLAYER") + "]: " + String(row.content || "").slice(0, 1800)
-  ).join("\n").slice(-9000);
+    "[MESSAGE_ID=" + Number(row.id || 0) + "][" + (row.role === "assistant" ? "CHARACTER" : "PLAYER") + "]: " + String(row.content || "").slice(0, 4000)
+  ).join("\n").slice(-20000);
 }
 
 export function hasExactEvidence(item, rows) {
