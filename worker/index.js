@@ -5,7 +5,7 @@ import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscri
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261229.7";
+const WORKER_VERSION = "0.1.0-exp.20261229.8";
 
 function response(data, status, origin) {
   const headers = {
@@ -105,6 +105,27 @@ async function embedUnembeddedMemories(env, storyId, characterId) {
   for (let i = 0; i < Math.min(items.length, vectors.length); i++) {
     if (!Array.isArray(vectors[i]) || !vectors[i].length) continue;
     await env.DB.prepare("UPDATE memories SET embedding_json=?,embedding_model='@cf/baai/bge-m3',embedded_at=CURRENT_TIMESTAMP WHERE id=? AND embedding_json IS NULL").bind(JSON.stringify(vectors[i]), items[i].id).run(); updated++;
+  }
+  return updated;
+}
+
+async function embedNextUnembeddedMemories(env, limit = 8) {
+  // Backfill is global rather than tied to whichever character happens to chat
+  // next. It runs only in waitUntil, so old records gradually become semantic
+  // searchable without delaying a live response.
+  const rows = await env.DB.prepare(
+    "SELECT id,content FROM memories WHERE embedding_json IS NULL ORDER BY id ASC LIMIT ?"
+  ).bind(Math.round(clamp(limit, 1, 20, 8))).all();
+  const items = rows.results || [];
+  if (!items.length) return 0;
+  const vectors = await embedTexts(env, items.map(row => row.content));
+  let updated = 0;
+  for (let i = 0; i < Math.min(items.length, vectors.length); i++) {
+    if (!Array.isArray(vectors[i]) || !vectors[i].length) continue;
+    const result = await env.DB.prepare(
+      "UPDATE memories SET embedding_json=?,embedding_model='@cf/baai/bge-m3',embedded_at=CURRENT_TIMESTAMP WHERE id=? AND embedding_json IS NULL"
+    ).bind(JSON.stringify(vectors[i]), items[i].id).run();
+    updated += Number(result.meta?.changes || 0);
   }
   return updated;
 }
@@ -228,6 +249,9 @@ async function retrieveContext(env, x, ctx) {
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(drainExtractionQueue(env, 2).catch(error => {
       console.error("RP Memory background extraction drain failed:", String(error?.message || error));
+    }));
+    ctx.waitUntil(embedNextUnembeddedMemories(env, 8).catch(error => {
+      console.warn("RP Memory global embedding backfill deferred:", String(error?.message || error));
     }));
   }
   let queryVector = [];
