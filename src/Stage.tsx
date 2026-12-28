@@ -430,8 +430,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       systemMessage = "RP Memory: " + approved.length + " rule proposal(s) activated.";
     } else if (command === "/rp status") {
       modifiedMessage = "Continue the roleplay naturally without treating the status command as story dialogue.";
-      const character = ensureCharacter(this.state, characterId);
-      systemMessage = "RP Memory status — Level " + character.level + "; powers: " + character.powers.join(", ") + "; world time: " + this.state.world.timeOfDay + "; memories: " + this.state.memories.length + "; pending rules: " + this.state.pendingRules.length + ".";
     }
     let directions = summarize(this.state, characterId, this.config, userMessage.content) + [
       "",
@@ -463,6 +461,18 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         console.warn("RP Memory remote retrieval unavailable; continuing with local chat state.", error);
         // Do not inject infrastructure failures into the character's prompt.
       }
+    }
+    if (command === "/rp status") {
+      const character = ensureCharacter(this.state, characterId);
+      systemMessage = "RP Memory status — Level " + character.level
+        + "; powers: " + character.powers.join(", ")
+        + "; world time: " + this.state.world.timeOfDay
+        + "; local memories: " + this.state.memories.length
+        + "; remote long-term memories: " + (this.state.remoteMemoryCount || 0)
+        + "; archived messages: " + (this.state.remoteArchivedMessages || 0)
+        + "; pending transcript sync: " + (this.state.archiveQueue?.length || 0)
+        + "; pending rules: " + this.state.pendingRules.length
+        + "; server: " + (this.state.remoteStatus || "not tested yet") + ".";
     }
     return { stageDirections: directions, messageState: this.state, modifiedMessage, systemMessage, chatState: null, error: null };
   }
