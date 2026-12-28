@@ -506,17 +506,59 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   render(): ReactElement {
     const character = this.state.characters[Object.keys(this.state.characters)[0]] || { level: 1, powers: [] };
-    return <div style={{fontFamily:"system-ui",padding:12,color:"white",background:"#151b25",borderRadius:10}}>
-      <strong>RP Memory · Active</strong>
-      <div>World: {this.state.world.name}</div>
-      <div>In-world time: Y{this.state.world.year} M{this.state.world.month} D{this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
-      <div>Level: {character.level} · Powers: {character.powers?.length || 0}</div>
-      <div>Archived messages: {this.state.remoteArchivedMessages || 0} · Remote long-term memories: {this.state.remoteMemoryCount || 0}</div>
-      <div>Local state memories: {this.state.memories.length} · Pending transcript sync: {this.state.archiveQueue?.length || 0}</div>
-      <div>Memory extraction: {this.state.remoteExtractionStatus || "Waiting for archived turns"}</div>
-      <div>Active rules: {this.state.rules.filter(r=>r.enabled).length} · Pending rule proposals: {this.state.pendingRules.length}</div>
-      <div style={{fontSize:12,opacity:0.85,marginTop:4}}>Server: {this.state.remoteStatus || (this.remoteEnabled() ? "Not tested yet · send a message" : "Configuration missing")}</div>
-      <small>Full transcript auto-archive is independent of optional memory extraction · Commands: /rp status · /rp approve</small>
-    </div>;
+    const serverStatus = this.state.remoteStatus || (this.remoteEnabled() ? "Not tested yet · send a message" : "Configuration missing");
+    const connected = serverStatus.includes("CONNECTED");
+    const card: React.CSSProperties = {
+      boxSizing: "border-box", width: "100%", maxWidth: "100%", padding: 14,
+      color: "#e8edf7", background: "linear-gradient(145deg,#172235 0%,#101827 100%)",
+      border: "1px solid rgba(148,163,184,.24)", borderRadius: 14,
+      boxShadow: "0 8px 24px rgba(0,0,0,.18)", fontFamily: "Inter,system-ui,sans-serif",
+      fontSize: 13, lineHeight: 1.45, overflowWrap: "anywhere"
+    };
+    const metric: React.CSSProperties = {
+      minWidth: 0, padding: "9px 10px", borderRadius: 10,
+      background: "rgba(255,255,255,.055)", border: "1px solid rgba(148,163,184,.13)"
+    };
+    const muted: React.CSSProperties = { color: "#a9b8cc", fontSize: 11 };
+    const value: React.CSSProperties = { color: "#f8fafc", fontSize: 19, fontWeight: 700, lineHeight: 1.2, marginTop: 3 };
+    return <section style={card}>
+      <header style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap",marginBottom:12}}>
+        <div>
+          <div style={{fontSize:16,fontWeight:750,letterSpacing:".01em"}}>RP Memory</div>
+          <div style={{...muted,marginTop:2}}>Persistent roleplay memory · Active</div>
+        </div>
+        <span style={{display:"inline-flex",alignItems:"center",gap:6,padding:"5px 9px",borderRadius:999,
+          color:connected?"#86efac":"#fcd34d",background:connected?"rgba(34,197,94,.12)":"rgba(245,158,11,.12)",
+          border:"1px solid "+(connected?"rgba(34,197,94,.28)":"rgba(245,158,11,.28)"),fontSize:11,fontWeight:700}}>
+          <span style={{width:7,height:7,borderRadius:"50%",background:connected?"#4ade80":"#fbbf24"}} />
+          {connected ? "SERVER CONNECTED" : "CHECK CONNECTION"}
+        </span>
+      </header>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:8}}>
+        <div style={metric}><div style={muted}>LEVEL</div><div style={value}>{character.level}</div></div>
+        <div style={metric}><div style={muted}>POWERS</div><div style={value}>{character.powers?.length || 0}</div></div>
+        <div style={metric}><div style={muted}>ARCHIVED MESSAGES</div><div style={value}>{this.state.remoteArchivedMessages || 0}</div></div>
+        <div style={metric}><div style={muted}>LONG-TERM MEMORIES</div><div style={value}>{this.state.remoteMemoryCount || 0}</div></div>
+      </div>
+      <div style={{marginTop:11,padding:"10px 11px",borderRadius:10,background:"rgba(2,6,23,.28)"}}>
+        <div style={{fontWeight:650,marginBottom:5}}>World state</div>
+        <div style={{color:"#cbd5e1"}}>{this.state.world.name}</div>
+        <div style={muted}>Year {this.state.world.year} · Month {this.state.world.month} · Day {this.state.world.day} · {String(this.state.world.hour).padStart(2,"0")}:{String(this.state.world.minute).padStart(2,"0")} · {this.state.world.timeOfDay}</div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:8,marginTop:8}}>
+        <div style={metric}><div style={muted}>LOCAL MEMORIES</div><div style={{fontWeight:650,marginTop:3}}>{this.state.memories.length}</div></div>
+        <div style={metric}><div style={muted}>PENDING SYNC</div><div style={{fontWeight:650,marginTop:3}}>{this.state.archiveQueue?.length || 0}</div></div>
+        <div style={metric}><div style={muted}>ACTIVE RULES</div><div style={{fontWeight:650,marginTop:3}}>{this.state.rules.filter(r=>r.enabled).length}</div></div>
+        <div style={metric}><div style={muted}>PENDING RULES</div><div style={{fontWeight:650,marginTop:3}}>{this.state.pendingRules.length}</div></div>
+      </div>
+      <div style={{marginTop:11}}>
+        <div style={{fontWeight:650,marginBottom:3}}>Memory extraction</div>
+        <div style={{...muted,fontSize:12}}>{this.state.remoteExtractionStatus || "Waiting for archived turns"}</div>
+      </div>
+      <div style={{marginTop:10,paddingTop:9,borderTop:"1px solid rgba(148,163,184,.18)"}}>
+        <div style={{...muted,fontSize:12}}><strong style={{color:"#cbd5e1"}}>Server:</strong> {serverStatus}</div>
+        <div style={{...muted,marginTop:7}}>Commands: <code style={{color:"#bfdbfe"}}>/rp status</code> · <code style={{color:"#bfdbfe"}}>/rp approve</code></div>
+      </div>
+    </section>;
   }
 }
