@@ -5,7 +5,7 @@ import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscri
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261229.6";
+const WORKER_VERSION = "0.1.0-exp.20261229.7";
 
 function response(data, status, origin) {
   const headers = {
@@ -217,12 +217,19 @@ async function openSession(request, env, x) {
   if (!saved || saved.story_id !== storyId || saved.character_id !== characterId) fail("Session binding conflict", 409);
   return { id: saved.id, storyId: saved.story_id, characterId: saved.character_id, resumed: false };
 }
-async function retrieveContext(env, x) {
+async function retrieveContext(env, x, ctx) {
   const sessionId = clean(x.sessionId, 300);
   const session = await env.DB.prepare("SELECT * FROM chub_sessions WHERE id=?").bind(sessionId).first();
   if (!session) fail("Session not found", 404);
   const pov = session.character_id, query = clean(x.query, 6000);
-  const extractionFreshness = await drainConversationExtractions(env, session.conversation_id, 4);
+  const extractionFreshness = await drainConversationExtractions(env, session.conversation_id);
+  // Opportunistically advance the shared extraction backlog without delaying
+  // this retrieval response. This also lets queued jobs progress on reads.
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(drainExtractionQueue(env, 2).catch(error => {
+      console.error("RP Memory background extraction drain failed:", String(error?.message || error));
+    }));
+  }
   let queryVector = [];
   // Query embeddings improve semantic recall, but must never hold a live RP turn
   // hostage. Bound this optional enrichment and fall back to lexical+graph search.
@@ -617,7 +624,7 @@ async function handle(request, env, ctx) {
     if (path === "/api/chub/session/open") return response(await openSession(request, env, x), 201);
     if (path.startsWith("/api/chub/")) await authorizeSession(request, env, x);
     else if (path.startsWith("/api/")) await authorized(request, env);
-    if (path === "/api/chub/turn/context") return response(await retrieveContext(env, x), 200);
+    if (path === "/api/chub/turn/context") return response(await retrieveContext(env, x, ctx), 200);
     if (path === "/api/chub/turn/commit") return response(await commitMessage(env, x, ctx), 200);
     if (path === "/api/memory-candidates/accept") return response(await reviewCandidate(env, x, "accepted"), 200);
     if (path === "/api/memory-candidates/reject") return response(await reviewCandidate(env, x, "rejected"), 200);
