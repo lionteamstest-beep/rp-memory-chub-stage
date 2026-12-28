@@ -110,6 +110,15 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.ok(multilingual.body.entities.some(entity=>entity.name==="obsidian compass"));
   assert.ok(multilingual.body.concepts.some(concept=>concept.name==="navigation artifact"));
 
+  // A legacy test fixture accidentally landed in this exact production scope.
+  // Keep it stored for audit, but it must never be visible as story canon.
+  sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,embedding_json) VALUES(?,?,?,?,?,?,?,?)")
+    .run("story-A","character-A","semantic","TEST-ONLY MEMORY: Mira has a silver compass sewn into her sleeve.",5,0.99,JSON.stringify(["character-A"]),JSON.stringify(embeddingFor("Mira compass sleeve")));
+  const quarantined=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What compass is sewn into Mira's sleeve?",limit:12},tokenA);
+  assert.equal(quarantined.body.memories.some(memory=>memory.content.startsWith("TEST-ONLY MEMORY:")),false);
+  assert.equal(quarantined.body.relations.some(relation=>String(relation.object_value).includes("compass")),false);
+  assert.equal(quarantined.body.memoryCount,1,"test-only records remain stored but are excluded from the production memory count");
+
   const unrelated=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What color is the dragon's cloak?",limit:12},tokenA);
   assert.equal(unrelated.status,200);
   assert.equal(unrelated.body.memories.length,0,"unrelated queries must not retrieve an unsupported fact");
