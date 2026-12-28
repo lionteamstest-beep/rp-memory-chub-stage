@@ -9,17 +9,6 @@ tags:
 config_schema:
   type: object
   properties:
-    remoteMemoryUrl:
-      type: string
-      title: "RP Memory Server URL"
-      description: "Your own HTTPS RP Memory server endpoint, for example https://memory.example.com"
-      default: "https://rp-memory-chub-bridge.lionteamstest.workers.dev"
-    remoteMemoryToken:
-      type: string
-      format: password
-      title: "Private RP Memory Access Token"
-      description: "Required: paste the private bearer token supplied for your RP Memory bridge. Keep it secret; never publish it in source code."
-      default: ""
     memoryLimit:
       type: integer
       title: "Memories to retrieve"
@@ -32,8 +21,6 @@ config_schema:
       minimum: 2500
       maximum: 16000
       default: 7000
-  required:
-    - remoteMemoryToken
 
 github_path: 'https://github.com/lionteamstest-beep/rp-memory-chub-stage'
 
