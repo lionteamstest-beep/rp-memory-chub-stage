@@ -455,7 +455,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Extraction is defined over completed turns, so the current user message does
         // not need a synchronous archive before retrieval. Archive both roles after
         // the reply; never let a growing transcript backlog stall prompt generation.
-        const hasLocalBacklog = Boolean(this.state.archiveQueue?.length);
+        const hasLocalBacklog = (this.state.archiveQueue || []).some(item => item.role === "assistant");
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
