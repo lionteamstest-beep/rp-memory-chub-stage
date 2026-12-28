@@ -118,6 +118,7 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(quarantined.body.memories.some(memory=>memory.content.startsWith("TEST-ONLY MEMORY:")),false);
   assert.equal(quarantined.body.relations.some(relation=>/sleeve/i.test(String(relation.subject)+" "+String(relation.predicate)+" "+String(relation.object_value))),false);
   assert.equal(quarantined.body.memoryCount,1,"test-only records remain stored but are excluded from the production memory count");
+  assert.equal(quarantined.body.activeSummary.includes("TEST-ONLY MEMORY:"),false,"cached profile summaries must not re-inject quarantined fixtures");
 
   const unrelated=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What color is the dragon's cloak?",limit:12},tokenA);
   assert.equal(unrelated.status,200);
