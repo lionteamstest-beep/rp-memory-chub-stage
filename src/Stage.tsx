@@ -372,7 +372,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       headers: { "content-type": "application/json", authorization: "Bearer " + accessToken },
       body: JSON.stringify(payload),
       // Keep optional remote memory from holding up a roleplay turn for too long.
-      signal: AbortSignal.timeout(path === "/api/chub/turn/context" ? 25000 : 5000)
+      signal: AbortSignal.timeout(path === "/api/chub/turn/context" ? 8000 : 5000)
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
@@ -452,16 +452,16 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        // Commit the current player message before asking the bridge to retrieve.
-        // The bridge extracts both roles together from each completed turn; the latest player message is archived before retrieval.
-        await this.flushArchiveQueue(sessionId, 10);
-        if (this.state.archiveQueue?.length) throw new Error("Transcript backlog remains; refusing stale memory injection");
+        // Extraction is defined over completed turns, so the current user message does
+        // not need a synchronous archive before retrieval. Archive both roles after
+        // the reply; never let a growing transcript backlog stall prompt generation.
+        const hasLocalBacklog = Boolean(this.state.archiveQueue?.length);
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
-        const memoryReady = context.memoryFreshness?.ready !== false;
+        const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
-        if (context.memoryFreshness && context.memoryFreshness.ready === false) {
-          directions += "\n\n[RP MEMORY FRESHNESS WARNING] Recent messages are archived but some extraction jobs are still pending or failed. Do not assume unprocessed details are remembered; rely only on visible current-turn evidence and retrieved canonical memories. If a past detail is not present, say you are unsure rather than inventing it.";
-          this.state.remoteExtractionStatus = "Memory sync incomplete · " + Number(context.memoryFreshness.pending || 0) + " pending · " + Number(context.memoryFreshness.failedRecent || 0) + " recent failed";
+        if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
+          directions += "\n\n[RP MEMORY FRESHNESS WARNING] Some recent transcript messages or extraction jobs are still syncing. Do not assume unprocessed details are remembered; rely only on visible current-chat evidence and previously verified canonical memories. If a past detail is absent, say you are unsure rather than inventing it.";
+          this.state.remoteExtractionStatus = "Memory sync incomplete · " + (hasLocalBacklog ? this.state.archiveQueue.length + " transcript message(s) queued · " : "") + Number(context.memoryFreshness?.pending || 0) + " extraction pending · " + Number(context.memoryFreshness?.processing || 0) + " processing · " + Number(context.memoryFreshness?.failedRecent || 0) + " recent failed";
         } else if (context.memoryFreshness) {
           this.state.remoteExtractionStatus = "Memory up to date · " + Number(context.memoryFreshness.processed || 0) + " extraction job(s) processed";
         }
@@ -511,7 +511,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        await this.flushArchiveQueue(sessionId);
+        await this.flushArchiveQueue(sessionId, 2);
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
