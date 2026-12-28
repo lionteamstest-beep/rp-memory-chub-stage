@@ -455,10 +455,14 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
         const activeSummary = String(context.activeSummary || "").trim().slice(0, 3200);
         if (activeSummary) directions += "\n\n[RP MEMORY — ACTIVE CANONICAL PROFILE]\n" + activeSummary;
+        const memoryEntities = Array.isArray(context.entities) ? context.entities.slice(0, 10) : [];
+        if (memoryEntities.length) directions += "\n\n[RP MEMORY — ENTITY INDEX]\n" + memoryEntities.map((entity: any) => entity.name + " (" + entity.type + ")").join(", ");
+        const memoryConcepts = Array.isArray(context.concepts) ? context.concepts.slice(0, 10) : [];
+        if (memoryConcepts.length) directions += "\n\n[RP MEMORY — CONCEPT INDEX]\n" + memoryConcepts.map((concept: any) => concept.name).join(", ");
         const graphRelations = Array.isArray(context.relations) ? context.relations.slice(0, 8) : [];
         if (graphRelations.length) directions += "\n\n[RP MEMORY GRAPH — RELATIONSHIPS & TEMPORAL CANON]\n" + graphRelations.map((r: any) =>
           "[" + String(r.status || "active") + (r.valid_from ? "; since " + r.valid_from : "") + (r.valid_to ? "; until " + r.valid_to : "") + "; confidence " + r.confidence + "] " + r.subject + " " + r.predicate + " " + r.object_value
-        ).join("\n") + "\nTreat conflicted relations as uncertain; never choose one as canon without new evidence."
+        ).join("\n") + "\nTreat conflicted relations as uncertain; superseded relations are historical only and never current canon.";
         // Transcript sync runs after the model has answered, never on the critical prompt path.
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
@@ -468,6 +472,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Do not inject infrastructure failures into the character's prompt.
       }
     }
+    directions += "\n\n[RP MEMORY GROUNDING & UNCERTAINTY POLICY]\nTreat retrieved memories, active profile and explicit current-chat events as the only established continuity evidence. Never invent a past event, promise, relationship, possession, identity or world fact to fill a gap. If the requested detail is absent or the graph marks it conflicted, clearly express uncertainty and ask for clarification instead of presenting a guess as canon. Distinguish what a character knows from what exists in the world.";
     if (command === "/rp status") {
       const character = ensureCharacter(this.state, characterId);
       systemMessage = "RP Memory status — Level " + character.level

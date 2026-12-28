@@ -36,4 +36,4 @@ Do not put the API token in this file or in source control.
 - Embedding work has a separate bounded daily reservation (up to 3,000 estimated neurons and 300 requests). Existing memories are backfilled gradually in small batches.
 - Apply `0003_semantic_graph_memory.sql` before deploying this Worker revision. It is additive and does not delete existing messages or memories.
 
-Run pure architecture tests with `node --test worker/tests/*.test.mjs`.
+Run architecture and Worker integration tests with `node --test worker/tests/*.test.mjs`. The integration suite uses an isolated in-memory SQLite database and deterministic Workers AI stubs; it exercises session authentication, extraction, multilingual semantic recall, negative recall, scope isolation, graph retrieval and temporal supersession without touching production D1 or calling paid services.

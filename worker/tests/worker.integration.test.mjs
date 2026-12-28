@@ -104,7 +104,9 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(multilingual.status,200);
   assert.equal(multilingual.body.retrievalMode,"hybrid-vector+lexical+graph");
   assert.ok(multilingual.body.memories.some(memory=>memory.content.includes("obsidian compass")));
-  assert.ok(multilingual.body.activeSummary.includes("obsidian compass"));
+  assert.equal(multilingual.body.activeSummary.includes("obsidian compass"),false,"episodic story facts stay in archival memory, not the active profile");
+  assert.ok(multilingual.body.entities.some(entity=>entity.name==="obsidian compass"));
+  assert.ok(multilingual.body.concepts.some(concept=>concept.name==="navigation artifact"));
 
   const unrelated=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What color is the dragon's cloak?",limit:12},tokenA);
   assert.equal(unrelated.status,200);
@@ -126,5 +128,7 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(relationRows[2].object_value,"silver compass");
   const graphRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"Which compass does Mira own?",limit:12},tokenA);
   assert.ok(graphRecall.body.relations.some(relation=>relation.object_value==="silver compass"&&relation.status==="active"));
+  assert.ok(graphRecall.body.relations.some(relation=>relation.object_value==="obsidian compass"&&relation.status==="superseded"));
+  assert.ok(graphRecall.body.activeSummary.includes("silver compass"));
   sqlite.close();
 });

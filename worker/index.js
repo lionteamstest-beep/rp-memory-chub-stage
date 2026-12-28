@@ -1,6 +1,6 @@
 "use strict";
 
-import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary } from "./memory-core.mjs";
+import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
@@ -143,7 +143,7 @@ async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
   }
 }
 async function refreshActiveSummary(env, storyId, characterId) {
-  const rows=await env.DB.prepare("SELECT id,layer,content,importance,confidence,created_at FROM memories WHERE story_id=? AND character_id=? ORDER BY importance DESC,confidence DESC,id DESC LIMIT 100").bind(storyId,characterId).all();
+  const rows=await env.DB.prepare("SELECT id,layer,content,importance,confidence,created_at FROM memories WHERE story_id=? AND character_id=? AND layer IN ('core','character','relationship','world_lore','semantic') ORDER BY importance DESC,confidence DESC,id DESC LIMIT 100").bind(storyId,characterId).all();
   const memories=rows.results||[], summary=buildActiveSummary(memories,3200);
   await env.DB.prepare("INSERT INTO memory_summaries(story_id,character_id,summary,source_memory_count,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(story_id,character_id) DO UPDATE SET summary=excluded.summary,source_memory_count=excluded.source_memory_count,updated_at=CURRENT_TIMESTAMP").bind(storyId,characterId,summary,memories.length).run();
   return summary;
@@ -223,18 +223,41 @@ async function retrieveContext(env, x) {
   try { queryVector = (await embedTexts(env, [query]))[0] || []; }
   catch (error) { console.warn("RP Memory query embedding unavailable:", String(error?.message || error)); }
   const result = await env.DB.prepare("SELECT id,layer,content,importance,confidence,witness_ids_json,created_at,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY importance DESC,confidence DESC,id DESC LIMIT 500").bind(session.story_id, session.character_id).all();
-  const visible = (result.results || []).filter(memory => { let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {} return witnesses.includes("*") || witnesses.includes(pov); });
+  const relationStates = await env.DB.prepare("SELECT source_memory_id,SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END) AS superseded_count FROM memory_relations WHERE story_id=? AND character_id=? GROUP BY source_memory_id").bind(session.story_id,session.character_id).all();
+  const fullySuperseded = new Set((relationStates.results||[]).filter(row=>Number(row.active_count||0)===0&&Number(row.superseded_count||0)>0).map(row=>Number(row.source_memory_id)));
+  const visible = (result.results || []).filter(memory => { let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {} return (witnesses.includes("*") || witnesses.includes(pov)) && !fullySuperseded.has(Number(memory.id)); });
   const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
-  const tokens = queryTokens(query);
-  const graphRows = await env.DB.prepare("SELECT r.id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id WHERE r.story_id=? AND r.character_id=? AND r.status IN ('active','conflicted') ORDER BY r.confidence DESC,r.id DESC LIMIT 100").bind(session.story_id,session.character_id).all();
-  const relations = (graphRows.results||[]).filter(relation => { let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{} if(!(witnesses.includes("*")||witnesses.includes(pov))) return false; if(!tokens.length) return relation.status==='active'; const haystack=(relation.subject+' '+relation.predicate+' '+relation.object_value).toLocaleLowerCase(); return tokens.some(token=>haystack.includes(token)) || relation.status==='conflicted'; }).slice(0,8).map(({witness_ids_json,...relation})=>relation);
+  const tokens = tokenize(query);
+  const graphRows = await env.DB.prepare("SELECT r.id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id WHERE r.story_id=? AND r.character_id=? AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 100").bind(session.story_id,session.character_id).all();
+  const relations = (graphRows.results||[]).filter(relation => { let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{} if(!(witnesses.includes("*")||witnesses.includes(pov))) return false; if(!tokens.length) return relation.status==='active'; const haystack=tokenize(relation.subject+' '+relation.predicate+' '+relation.object_value); return tokens.some(token=>haystack.includes(token)); }).slice(0,8).map(({witness_ids_json,...relation})=>relation);
+  const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
+  const [entityRows,conceptRows] = await Promise.all([
+    env.DB.prepare("SELECT e.display_name,e.entity_type,l.role,l.confidence,l.memory_id,m.witness_ids_json FROM memory_entity_links l JOIN memory_entities e ON e.id=l.entity_id JOIN memories m ON m.id=l.memory_id WHERE m.story_id=? AND m.character_id=? ORDER BY l.confidence DESC LIMIT 200").bind(session.story_id,session.character_id).all(),
+    env.DB.prepare("SELECT c.display_name,l.confidence,l.memory_id,m.witness_ids_json FROM memory_concept_links l JOIN memory_concepts c ON c.id=l.concept_id JOIN memories m ON m.id=l.memory_id WHERE m.story_id=? AND m.character_id=? ORDER BY l.confidence DESC LIMIT 200").bind(session.story_id,session.character_id).all()
+  ]);
+  const entities = [], entitySeen = new Set();
+  for (const entity of (entityRows.results||[])) {
+    let witnesses=[]; try{witnesses=JSON.parse(entity.witness_ids_json||"[]");}catch{}
+    const key=canonicalEntityKey(entity.display_name);
+    if(!(witnesses.includes("*")||witnesses.includes(pov))||!selectedMemoryIds.has(Number(entity.memory_id))||entitySeen.has(key)) continue;
+    entitySeen.add(key); entities.push({name:entity.display_name,type:entity.entity_type,role:entity.role,confidence:entity.confidence});
+    if(entities.length>=10) break;
+  }
+  const concepts = [], conceptSeen = new Set();
+  for (const concept of (conceptRows.results||[])) {
+    let witnesses=[]; try{witnesses=JSON.parse(concept.witness_ids_json||"[]");}catch{}
+    const key=canonicalEntityKey(concept.display_name);
+    if(!(witnesses.includes("*")||witnesses.includes(pov))||!selectedMemoryIds.has(Number(concept.memory_id))||conceptSeen.has(key)) continue;
+    conceptSeen.add(key); concepts.push({name:concept.display_name,confidence:concept.confidence});
+    if(concepts.length>=10) break;
+  }
   const [memoryCount,messageCount,summaryRow] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=?").bind(session.story_id,session.character_id).first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first(),
     env.DB.prepare("SELECT summary FROM memory_summaries WHERE story_id=? AND character_id=?").bind(session.story_id,session.character_id).first()
   ]);
-  return { sessionId,storyId:session.story_id,characterId:session.character_id,memories,relations,activeSummary:summaryRow?.summary||"",retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:Number(memoryCount?.n||0),archivedMessages:Number(messageCount?.n||0) };
+  return { sessionId,storyId:session.story_id,characterId:session.character_id,memories,relations,entities,concepts,activeSummary:summaryRow?.summary||"",retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:Number(memoryCount?.n||0),archivedMessages:Number(messageCount?.n||0) };
 }
 
 async function reserveAiBudget(env) {
