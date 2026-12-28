@@ -5,7 +5,7 @@ import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscri
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261228.5";
+const WORKER_VERSION = "0.1.0-exp.20261229.6";
 
 function response(data, status, origin) {
   const headers = {
