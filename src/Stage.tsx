@@ -473,7 +473,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Do not inject infrastructure failures into the character's prompt.
       }
     }
-    directions += "\n\n[RP MEMORY GROUNDING & UNCERTAINTY POLICY]\nTreat retrieved memories, active profile and explicit current-chat events as the only established continuity evidence. Never invent a past event, promise, relationship, possession, identity or world fact to fill a gap. If the requested detail is absent or the graph marks it conflicted, clearly express uncertainty and ask for clarification instead of presenting a guess as canon. Distinguish what a character knows from what exists in the world.";
+    directions += "\n\n[RP MEMORY GROUNDING & UNCERTAINTY POLICY]\nTreat retrieved memories, active profile and explicit current-chat events as the only established continuity evidence. Never invent a past event, promise, relationship, possession, identity or world fact to fill a gap. Use only details directly entailed by the evidence: do not embellish a retrieved fact with an unrecorded origin, owner, history, cause, mechanism, physical detail, ability or consequence. For example, knowing that a character rubs a worn compass edge does not establish who gave it to them or whether its needle works. If the requested detail is absent or the graph marks it conflicted, clearly express uncertainty and ask for clarification instead of presenting a guess as canon. Distinguish what a character knows from what exists in the world.";
     if (command === "/rp status") {
       const character = ensureCharacter(this.state, characterId);
       systemMessage = "RP Memory status — Level " + character.level
