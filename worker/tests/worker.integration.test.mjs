@@ -43,7 +43,7 @@ function createDatabase() {
     "CREATE INDEX idx_candidates_review ON memory_candidates(status,story_id,created_at)",
     "CREATE INDEX idx_characters_story ON characters(story_id)",
     "CREATE INDEX idx_chub_sessions_story_character ON chub_sessions(story_id,character_id)",
-    "CREATE TRIGGER auto_accept_memory_candidate AFTER INSERT ON memory_candidates WHEN NEW.confidence>=0.80 AND NEW.importance>=2 AND length(trim(NEW.content))>=15 BEGIN INSERT OR IGNORE INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(NEW.story_id,NEW.character_id,NEW.layer,NEW.content,NEW.importance,NEW.confidence,NEW.witness_ids_json,NEW.id); UPDATE memory_candidates SET status='accepted',reviewed_at=CURRENT_TIMESTAMP,accepted_memory_id=(SELECT id FROM memories WHERE story_id=NEW.story_id AND character_id=NEW.character_id AND layer=NEW.layer AND lower(trim(content))=lower(trim(NEW.content)) LIMIT 1) WHERE id=NEW.id; END"
+    
   ].join(";\n") + ";";
   db.exec(schema);
   const migration=readFileSync(new URL("../migrations/0003_semantic_graph_memory.sql",import.meta.url),"utf8");
@@ -61,12 +61,14 @@ function makeAI() {
     const memory=replacement ? {
       layer:"relationship",content:"Mira replaced the obsidian compass with the silver compass in Year 2.",
       importance:5,confidence:0.99,
+      evidenceQuote:"SECOND_FACT: In Year 2, Mira replaces the obsidian compass with a silver compass.",evidenceMessageId:3,
       entities:[{name:"Mira",type:"character",role:"subject"},{name:"silver compass",type:"object"}],
       concepts:["replacement of a navigation artifact"],
       relations:[{subject:"Mira",predicate:"owns",object:"silver compass",valid_from:"Year 2",supersedes_previous:true,confidence:0.99}]
     } : {
       layer:"story",content:"Mira's obsidian compass points toward the drowned archive.",
       importance:5,confidence:0.99,
+      evidenceQuote:"Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.",evidenceMessageId:1,
       entities:[{name:"Mira",type:"character",role:"subject"},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
       concepts:["navigation artifact","hidden archive"],
       relations:[
