@@ -156,7 +156,8 @@ test("context retrieval never waits for a slow background extraction",async()=>{
   for(let i=0;i<20&&!finishExtractor;i++) await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(typeof finishExtractor,"function","background extractor should have started");
   const started=Date.now();
-  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where is the ORBIT-73 notebook?",limit:12},token);
+  const contextBackground=[];
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where is the ORBIT-73 notebook?",limit:12},token,{waitUntil(promise){contextBackground.push(promise);}});
   const elapsed=Date.now()-started;
   assert.equal(context.status,200);
   assert.ok(elapsed<1000,"context retrieval must not wait for the unresolved extraction model call");
@@ -164,5 +165,6 @@ test("context retrieval never waits for a slow background extraction",async()=>{
   assert.ok(context.body.memoryFreshness.pending+context.body.memoryFreshness.processing>0);
   finishExtractor();
   await Promise.all(background);
+  await Promise.all(contextBackground);
   sqlite.close();
 });
