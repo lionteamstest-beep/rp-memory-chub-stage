@@ -281,10 +281,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   private ensureChatIdentity(): void {
     const init = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
-    if (!init.bridgeSessionId) init.bridgeSessionId = "chub_" + cryptoId();
-    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = secureSessionToken();
-    if (!init.remoteStoryId) init.remoteStoryId = "chub_story_" + cryptoId();
-    if (!init.remoteCharacterId) init.remoteCharacterId = "chub_char_" + cryptoId();
+    if (!init.bridgeSessionId) init.bridgeSessionId = this.state.bridgeSessionId || "chub_" + cryptoId();
+    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = this.state.remoteAccessToken || secureSessionToken();
+    if (!init.remoteStoryId) init.remoteStoryId = this.state.remoteStoryId || "chub_story_" + cryptoId();
+    if (!init.remoteCharacterId) init.remoteCharacterId = this.state.remoteCharacterId || "chub_char_" + cryptoId();
     this.initial = init;
     this.state.bridgeSessionId = init.bridgeSessionId;
     this.state.remoteAccessToken = init.remoteAccessToken;
@@ -417,11 +417,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       return result.id;
     } catch (error) {
       if (!/HTTP 401/.test(String((error as any)?.message || error))) throw error;
-      this.state.bridgeSessionId = "chub_" + cryptoId();
-      this.state.remoteStoryId = undefined;
-      this.state.remoteCharacterId = undefined;
-      this.state.remoteMigrationNotice = "A new private server session was created; older remote history was not unlocked.";
-      return this.openRemoteSession(characterId);
+      // Never silently rotate a session on an auth mismatch: that made a reload
+      // look like a successful empty memory reset. Preserve the old identity and
+      // surface the failure so the user can recover or explicitly start a new chat.
+      this.state.remoteStatus = "SESSION AUTH ERROR · saved remote history preserved; no replacement session was created";
+      throw error;
     }
   }
 
