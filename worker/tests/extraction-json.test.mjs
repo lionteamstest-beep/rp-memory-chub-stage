@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript } from "../extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "../extraction-json.mjs";
 
 test("extractor accepts a valid JSON object", () => {
   assert.deepEqual(parseExtractorJson('{"memories":[]}'), { memories: [] });
@@ -36,4 +36,11 @@ test("extraction transcript is restored to chronological order", () => {
     { id: 11, role: "user", content: "Mika keeps a blue notebook." }
   ]);
   assert.equal(transcript, "[MESSAGE_ID=11][PLAYER]: Mika keeps a blue notebook.\n[MESSAGE_ID=12][CHARACTER]: Mika confirms the fact.");
+});
+
+test("evidence validation requires an exact quote from the cited source message", () => {
+  const rows = [{ id: 41, role: "user", content: "Mika keeps a small green notebook labeled ORBIT-73." }];
+  assert.equal(hasExactEvidence({ evidenceMessageId: 41, evidenceQuote: "green notebook labeled ORBIT-73" }, rows), true);
+  assert.equal(hasExactEvidence({ evidenceMessageId: 41, evidenceQuote: "Mika was given a green notebook" }, rows), false);
+  assert.equal(hasExactEvidence({ evidenceMessageId: 99, evidenceQuote: "green notebook labeled ORBIT-73" }, rows), false);
 });
