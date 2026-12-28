@@ -28,6 +28,7 @@ type RPState = {
   remoteArchivedMessages?: number;
   remoteMemoryCount?: number;
   remoteExtractionStatus?: string;
+  remoteWorkerVersion?: string;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
@@ -36,7 +37,7 @@ type ChatState = { note?: string };
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
-const STAGE_VERSION = "0.1.0-exp.20261228.1";
+const STAGE_VERSION = "0.1.0-exp.20261228.2";
 const MAX_MEMORIES = 300;
 const MAX_EVENTS = 100;
 const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
@@ -377,7 +378,9 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       const detail = await response.text().catch(() => "");
       throw new Error("HTTP " + response.status + (detail ? ": " + detail.slice(0,180) : ""));
     }
-    return response.json();
+    const result = await response.json();
+    if (result?.workerVersion) this.state.remoteWorkerVersion = String(result.workerVersion).slice(0, 80);
+    return result;
   }
 
   private async openRemoteSession(characterId: string): Promise<string> {
@@ -571,7 +574,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         <div style={{...muted,fontSize:12}}><strong style={{color:"#cbd5e1"}}>Server:</strong> {serverStatus}</div>
         <div style={{...muted,marginTop:7}}>Commands: <code style={{color:"#bfdbfe"}}>/rp status</code> · <code style={{color:"#bfdbfe"}}>/rp approve</code></div>
       </div>
-      <div style={{marginTop:8,textAlign:"right",fontSize:9,lineHeight:1.2,color:"#718096",letterSpacing:".02em"}}>Stage v{STAGE_VERSION}</div>
+      <div style={{marginTop:8,textAlign:"right",fontSize:9,lineHeight:1.2,color:"#718096",letterSpacing:".02em"}}>Stage v{STAGE_VERSION} · Bridge v{this.state.remoteWorkerVersion || "checking"}</div>
     </section>;
   }
 }
