@@ -224,8 +224,21 @@ async function retrieveContext(env, x) {
   const pov = session.character_id, query = clean(x.query, 6000);
   const extractionFreshness = await drainConversationExtractions(env, session.conversation_id, 4);
   let queryVector = [];
-  try { queryVector = (await embedTexts(env, [query]))[0] || []; }
-  catch (error) { console.warn("RP Memory query embedding unavailable:", String(error?.message || error)); }
+  // Query embeddings improve semantic recall, but must never hold a live RP turn
+  // hostage. Bound this optional enrichment and fall back to lexical+graph search.
+  let embeddingTimer;
+  try {
+    const embeddingWork = embedTexts(env, [query]).then(vectors => vectors[0] || []).catch(error => {
+      console.warn("RP Memory query embedding unavailable:", String(error?.message || error));
+      return [];
+    });
+    const embeddingDeadline = new Promise(resolve => {
+      embeddingTimer = setTimeout(() => resolve([]), 1800);
+    });
+    queryVector = await Promise.race([embeddingWork, embeddingDeadline]);
+  } finally {
+    if (embeddingTimer) clearTimeout(embeddingTimer);
+  }
   const result = await env.DB.prepare("SELECT id,layer,content,importance,confidence,witness_ids_json,created_at,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY importance DESC,confidence DESC,id DESC LIMIT 500").bind(session.story_id, session.character_id).all();
   const relationStates = await env.DB.prepare("SELECT source_memory_id,SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END) AS superseded_count FROM memory_relations WHERE story_id=? AND character_id=? GROUP BY source_memory_id").bind(session.story_id,session.character_id).all();
   const fullySuperseded = new Set((relationStates.results||[]).filter(row=>Number(row.active_count||0)===0&&Number(row.superseded_count||0)>0).map(row=>Number(row.source_memory_id)));
@@ -457,14 +470,28 @@ async function drainExtractionQueue(env, maxJobs = 2, conversationId = null) {
   return { status: "batch_limit", completed, errors };
 }
 
-async function drainConversationExtractions(env, conversationId, maxJobs = 4) {
-  const drained = await drainExtractionQueue(env, maxJobs, conversationId);
-  const [pending, failed] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='pending' AND source_message_id >= COALESCE((SELECT MAX(id)-12 FROM messages WHERE conversation_id=?),0)").bind(conversationId,conversationId).first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='failed' AND source_message_id >= COALESCE((SELECT MAX(id)-12 FROM messages WHERE conversation_id=?),0)").bind(conversationId,conversationId).first()
+async function drainConversationExtractions(env, conversationId) {
+  // Context retrieval is on the live RP response path. Never run LLM extraction
+  // synchronously here: extraction is already scheduled from commitMessage via
+  // waitUntil. Only inspect queue state and return immediately.
+  const recent = "source_message_id >= COALESCE((SELECT MAX(id)-12 FROM messages WHERE conversation_id=?),0)";
+  const [pending, processing, failed] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='pending' AND " + recent).bind(conversationId,conversationId).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='processing' AND " + recent).bind(conversationId,conversationId).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='failed' AND " + recent).bind(conversationId,conversationId).first()
   ]);
-  const pendingCount = Number(pending?.n || 0), failedRecent = Number(failed?.n || 0);
-  return { ready: pendingCount === 0 && failedRecent === 0, pending: pendingCount, failedRecent, processed: drained.completed, errors: drained.errors || 0, status: drained.status };
+  const pendingCount = Number(pending?.n || 0);
+  const processingCount = Number(processing?.n || 0);
+  const failedRecent = Number(failed?.n || 0);
+  return {
+    ready: pendingCount === 0 && processingCount === 0 && failedRecent === 0,
+    pending: pendingCount,
+    processing: processingCount,
+    failedRecent,
+    processed: 0,
+    errors: 0,
+    status: processingCount ? "background_processing" : pendingCount ? "queued" : failedRecent ? "failed" : "idle"
+  };
 }
 
 async function queueExtraction(env, session, sourceMessageId) {
