@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseExtractorJson } from "../extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript } from "../extraction-json.mjs";
 
 test("extractor accepts a valid JSON object", () => {
   assert.deepEqual(parseExtractorJson('{"memories":[]}'), { memories: [] });
@@ -24,4 +24,16 @@ trailing }`;
 
 test("extractor rejects truncated JSON instead of silently storing partial facts", () => {
   assert.throws(() => parseExtractorJson('{"memories":[{"content":"unfinished'), /incomplete JSON/);
+});
+
+test("queued extraction transcript is bounded to its source message", () => {
+  assert.match(EXTRACTION_TRANSCRIPT_SQL, /conversation_id=\\? AND id<=\\? ORDER BY id DESC LIMIT 8/);
+});
+
+test("extraction transcript is restored to chronological order", () => {
+  const transcript = formatExtractionTranscript([
+    { role: "assistant", content: "Mika confirms the fact." },
+    { role: "user", content: "Mika keeps a blue notebook." }
+  ]);
+  assert.equal(transcript, "PLAYER: Mika keeps a blue notebook.\\nCHARACTER: Mika confirms the fact.");
 });
