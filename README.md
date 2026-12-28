@@ -12,14 +12,13 @@ yarn build
 
 ## Chub configuration
 
-Configure these values in Chub after publishing:
+No server URL or private access token is required. The Stage uses the published HTTPS bridge automatically and creates a cryptographically random credential scoped to each chat. The credential is stored with that chat's Stage state; it is never shared between chats or exposed as a server-wide key.
 
-- **RP Memory Server URL** — defaults to the deployed HTTPS bridge.
-- **Private RP Memory Access Token** — required bearer token; keep it secret.
+Optional settings are limited to:
 - **Memories to retrieve** — number of relevant memories requested per turn.
 - **Local context character budget** — maximum local context size.
 
-Do not commit server tokens. The Stage iframe cannot connect to a phone's `127.0.0.1`; the bridge must be reachable over HTTPS.
+The bridge applies per-session request limits and a bootstrap limit for new sessions. Server-side AI extraction also has a bounded daily allowance, so free usage is subject to service capacity and Cloudflare quotas. The Stage iframe cannot connect to a phone's `127.0.0.1`; the bridge is hosted over HTTPS.
 
 ## Persistence and extraction
 
