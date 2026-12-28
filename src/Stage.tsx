@@ -268,6 +268,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
     this.state = clone(data.messageState || initialState(data.initState?.worldName || "Untitled World"));
+    // Clear the obsolete pre-self-configuring token error persisted by older Stage builds.
+    if (this.state.remoteStatus === "CONFIG MISSING: private access token") {
+      this.state.remoteStatus = "Not tested yet · send a message";
+    }
     this.characters = data.characters || {};
     this.config = data.config || {};
     this.initial = data.initState || null;
