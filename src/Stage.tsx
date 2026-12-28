@@ -455,8 +455,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Commit the current player message before asking the bridge to retrieve.
         // The bridge extracts both roles together from each completed turn; the latest player message is archived before retrieval.
         await this.flushArchiveQueue(sessionId, 10);
+        if (this.state.archiveQueue?.length) throw new Error("Transcript backlog remains; refusing stale memory injection");
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
-        const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
+        const memoryReady = context.memoryFreshness?.ready !== false;
+        const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
         if (context.memoryFreshness && context.memoryFreshness.ready === false) {
           directions += "\n\n[RP MEMORY FRESHNESS WARNING] Recent messages are archived but some extraction jobs are still pending or failed. Do not assume unprocessed details are remembered; rely only on visible current-turn evidence and retrieved canonical memories. If a past detail is not present, say you are unsure rather than inventing it.";
           this.state.remoteExtractionStatus = "Memory sync incomplete · " + Number(context.memoryFreshness.pending || 0) + " pending · " + Number(context.memoryFreshness.failedRecent || 0) + " recent failed";
@@ -466,13 +468,13 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
-        const activeSummary = String(context.activeSummary || "").trim().slice(0, 3200);
+        const activeSummary = memoryReady ? String(context.activeSummary || "").trim().slice(0, 3200) : "";
         if (activeSummary) directions += "\n\n[RP MEMORY — ACTIVE CANONICAL PROFILE]\n" + activeSummary;
-        const memoryEntities = Array.isArray(context.entities) ? context.entities.slice(0, 10) : [];
+        const memoryEntities = memoryReady && Array.isArray(context.entities) ? context.entities.slice(0, 10) : [];
         if (memoryEntities.length) directions += "\n\n[RP MEMORY — ENTITY INDEX]\n" + memoryEntities.map((entity: any) => entity.name + " (" + entity.type + ")").join(", ");
-        const memoryConcepts = Array.isArray(context.concepts) ? context.concepts.slice(0, 10) : [];
+        const memoryConcepts = memoryReady && Array.isArray(context.concepts) ? context.concepts.slice(0, 10) : [];
         if (memoryConcepts.length) directions += "\n\n[RP MEMORY — CONCEPT INDEX]\n" + memoryConcepts.map((concept: any) => concept.name).join(", ");
-        const graphRelations = Array.isArray(context.relations) ? context.relations.slice(0, 8) : [];
+        const graphRelations = memoryReady && Array.isArray(context.relations) ? context.relations.slice(0, 8) : [];
         if (graphRelations.length) directions += "\n\n[RP MEMORY GRAPH — RELATIONSHIPS & TEMPORAL CANON]\n" + graphRelations.map((r: any) =>
           "[" + String(r.status || "active") + (r.valid_from ? "; since " + r.valid_from : "") + (r.valid_to ? "; until " + r.valid_to : "") + "; confidence " + r.confidence + "] " + r.subject + " " + r.predicate + " " + r.object_value
         ).join("\n") + "\nTreat conflicted relations as uncertain; superseded relations are historical only and never current canon.";
