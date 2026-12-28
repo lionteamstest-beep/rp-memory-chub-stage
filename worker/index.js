@@ -314,24 +314,52 @@ async function processNextExtraction(env) {
       "Do not convert intentions into guaranteed outcomes; store them as statements or promises. Distinguish player from character and preserve who knows each fact. " +
       "Facts must be understandable months later without the transcript. Importance 2=supporting, 3=continuity, 4=major identity/relationship/story, 5=critical canon. Confidence 0.8-1 only when directly supported. " +
       "If no durable fact exists, return {\"memories\":[]}. No markdown.";
-    const result = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+    const extractorModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+    const transcriptPrompt = "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript;
+    const readExtractorOutput = (response) => typeof response?.response === "string"
+      ? response.response
+      : response?.response && typeof response.response === "object"
+        ? JSON.stringify(response.response)
+        : typeof response?.choices?.[0]?.message?.content === "string"
+          ? response.choices[0].message.content
+          : "";
+    let result = await env.AI.run(extractorModel, {
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript }
+        { role: "user", content: transcriptPrompt }
       ],
-      max_tokens: 350,
+      // The previous 350-token ceiling truncated otherwise valid JSON for
+      // multi-fact transcripts, causing "Unterminated string in JSON".
+      max_tokens: 700,
       temperature: 0.1,
       response_format: { type: "json_object" }
     });
-    const output = typeof result?.response === "string"
-      ? result.response
-      : result?.response && typeof result.response === "object"
-        ? JSON.stringify(result.response)
-        : typeof result?.choices?.[0]?.message?.content === "string"
-          ? result.choices[0].message.content
-          : "";
+    let output = readExtractorOutput(result);
     if (!output) throw new Error("AI extractor returned no JSON content");
-    const parsed = JSON.parse(output);
+    let parsed;
+    try {
+      parsed = JSON.parse(output);
+    } catch (firstError) {
+      // Retry once with a deliberately smaller schema instead of permanently
+      // failing the extraction job on a truncated or malformed first response.
+      const retryPrompt = "Extract at most 3 explicit durable facts from this transcript. Return ONLY valid compact JSON in exactly this shape: {\\"memories\\":[{\\"layer\\":\\"character|relationship|story|semantic|episodic|world_lore|core\\",\\"content\\":\\"one concise standalone fact\\",\\"importance\\":3,\\"confidence\\":0.9,\\"entities\\":[],\\"concepts\\":[],\\"relations\\":[]}]} . No markdown, no explanation, escape all quotation marks and newlines correctly. If no durable facts, return {\\"memories\\":[]}.\n" + transcriptPrompt;
+      result = await env.AI.run(extractorModel, {
+        messages: [
+          { role: "system", content: "You output syntactically valid JSON only. Never truncate a JSON string. Keep the response concise." },
+          { role: "user", content: retryPrompt }
+        ],
+        max_tokens: 500,
+        temperature: 0,
+        response_format: { type: "json_object" }
+      });
+      output = readExtractorOutput(result);
+      if (!output) throw new Error("AI extractor retry returned no JSON content");
+      try {
+        parsed = JSON.parse(output);
+      } catch (retryError) {
+        throw new Error("AI extractor returned invalid JSON after retry: " + String(retryError?.message || retryError).slice(0, 180));
+      }
+    }
     const items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({ ...item, content: clean(item?.content, 1200), importance: Math.round(Number(item?.importance)), confidence: Number(item?.confidence) })).filter(item => item && LAYERS.has(item.layer) && item.content.length >= 15 && Number.isFinite(item.importance) && item.importance >= 2 && item.importance <= 5 && Number.isFinite(item.confidence) && item.confidence >= 0.8 && item.confidence <= 1);
     let extractedCount = 0, acceptedCount = 0;
     const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => { console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error)); return []; });
