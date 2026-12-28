@@ -32,8 +32,8 @@ test("queued extraction transcript is bounded to its source message", () => {
 
 test("extraction transcript is restored to chronological order", () => {
   const transcript = formatExtractionTranscript([
-    { role: "assistant", content: "Mika confirms the fact." },
-    { role: "user", content: "Mika keeps a blue notebook." }
+    { id: 12, role: "assistant", content: "Mika confirms the fact." },
+    { id: 11, role: "user", content: "Mika keeps a blue notebook." }
   ]);
-  assert.equal(transcript, "PLAYER: Mika keeps a blue notebook.\nCHARACTER: Mika confirms the fact.");
+  assert.equal(transcript, "[MESSAGE_ID=11][PLAYER]: Mika keeps a blue notebook.\n[MESSAGE_ID=12][CHARACTER]: Mika confirms the fact.");
 });
