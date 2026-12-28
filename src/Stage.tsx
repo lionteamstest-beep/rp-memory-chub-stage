@@ -317,10 +317,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.state.archiveQueue.push({ externalMessageId, role, content, ...(observations?.length ? { observations } : {}) });
   }
 
-  private async flushArchiveQueue(sessionId: string): Promise<number> {
+  private async flushArchiveQueue(sessionId: string, maxItems = 4): Promise<number> {
     const queue = this.state.archiveQueue || [];
     let archived = 0;
-    while (queue.length) {
+    // Bound each sync batch; any remainder stays persisted for the next turn.
+    while (queue.length && archived < maxItems) {
       const item = queue[0];
       const payload = {
         sessionId,
@@ -368,7 +369,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer " + accessToken },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(15000)
+      // Keep optional remote memory from holding up a roleplay turn for too long.
+      signal: AbortSignal.timeout(5000)
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
@@ -383,11 +385,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     const character = this.characters[characterId] || {};
     // Preserve the legacy identity once, then keep it stable across card metadata edits.
     // This also keeps existing chats bound to the same remote session after the upgrade.
-    if (!this.state.remoteStoryId || !this.state.remoteCharacterId) {
-      const signature = [character.name, character.personality, character.scenario, character.description].join("|");
-      this.state.remoteStoryId = "chub_story_" + stableHash(this.state.bridgeSessionId + "|" + this.state.world.name + "|" + signature);
-      this.state.remoteCharacterId = "chub_char_" + stableHash(this.state.remoteStoryId + "|" + (signature || characterId));
-    }
+    // New chats receive independent 128-bit random namespace IDs. Existing IDs are
+    // preserved so previously archived sessions remain attached and are never orphaned.
+    if (!this.state.remoteStoryId) this.state.remoteStoryId = "chub_story_" + cryptoId();
+    if (!this.state.remoteCharacterId) this.state.remoteCharacterId = "chub_char_" + cryptoId();
     const remoteStoryId = this.state.remoteStoryId;
     const remoteCharacterId = this.state.remoteCharacterId;
     try {
@@ -454,12 +455,13 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
-        await this.flushArchiveQueue(sessionId);
+        // Transcript sync runs after the model has answered, never on the critical prompt path.
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
-        this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
-        console.warn("RP Memory remote retrieval unavailable; using Chub messageState fallback.", error);
-        systemMessage = (systemMessage ? systemMessage + "\n" : "") + "RP Memory server error: " + this.state.remoteStatus;
+        const detail = String((error as any)?.message || error).slice(0,120);
+        this.state.remoteStatus = "OFFLINE · local roleplay continues · transcript sync queued" + (detail ? " (" + detail + ")" : "");
+        console.warn("RP Memory remote retrieval unavailable; continuing with local chat state.", error);
+        // Do not inject infrastructure failures into the character's prompt.
       }
     }
     return { stageDirections: directions, messageState: this.state, modifiedMessage, systemMessage, chatState: null, error: null };
