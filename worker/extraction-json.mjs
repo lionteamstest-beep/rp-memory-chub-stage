@@ -26,10 +26,10 @@ export function parseExtractorJson(output) {
 }
 
 export const EXTRACTION_TRANSCRIPT_SQL =
-  "SELECT role,content FROM messages WHERE conversation_id=? AND id<=? ORDER BY id DESC LIMIT 8";
+  "SELECT id,role,content FROM messages WHERE conversation_id=? AND id<=? ORDER BY id DESC LIMIT 12";
 
 export function formatExtractionTranscript(rows) {
   return [...rows].reverse().map(row =>
-    (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
-  ).join("\n").slice(-2500);
+    "[MESSAGE_ID=" + Number(row.id || 0) + "][" + (row.role === "assistant" ? "CHARACTER" : "PLAYER") + "]: " + String(row.content || "").slice(0, 1800)
+  ).join("\n").slice(-9000);
 }
