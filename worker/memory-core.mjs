@@ -8,8 +8,10 @@ export function normalizeText(value) {
     .replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 }
 
+const STOP_WORDS = new Set(["a","an","and","are","as","at","be","but","by","for","from","how","i","in","is","it","of","on","or","that","the","this","to","was","what","when","where","which","who","why","with","در","از","به","با","را","که","این","آن","یک","و","یا","برای","چه","کدام","است","می","شود","ها","های"]);
+
 export function tokenize(value) {
-  return Array.from(new Set(normalizeText(value).split(" ").filter(token => token.length > 1))).slice(0, 64);
+  return Array.from(new Set(normalizeText(value).split(" ").filter(token => token.length > 1 && !STOP_WORDS.has(token)))).slice(0, 64);
 }
 
 export function cosineSimilarity(left, right) {

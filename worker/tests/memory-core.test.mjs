@@ -9,6 +9,7 @@ test("normalization is Unicode-aware and canonicalizes Persian/English text", ()
   assert.equal(normalizeText("  THE  Moon—Gate! "), "the moon gate");
   assert.equal(normalizeText("دروازهٔ شمالی"), normalizeText("دروازه شمالی"));
   assert.ok(tokenize("ماه در آسمان").includes("آسمان"));
+  assert.deepEqual(tokenize("What color is the dragon's cloak?"), ["color", "dragon", "cloak"]);
 });
 
 test("cosine similarity handles identical, orthogonal and invalid vectors", () => {
