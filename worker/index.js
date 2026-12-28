@@ -99,7 +99,7 @@ async function embedTexts(env, texts) {
   return embeddingVectors(result, cleaned.length);
 }
 async function embedUnembeddedMemories(env, storyId, characterId) {
-  const rows = await env.DB.prepare("SELECT id,content FROM memories WHERE story_id=? AND character_id=? AND embedding_json IS NULL ORDER BY id DESC LIMIT 20").bind(storyId, characterId).all();
+  const rows = await env.DB.prepare("SELECT id,content FROM memories WHERE story_id=? AND character_id=? AND embedding_json IS NULL AND content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY id DESC LIMIT 20").bind(storyId, characterId).all();
   const items = rows.results || []; if (!items.length) return 0;
   const vectors = await embedTexts(env, items.map(row => row.content)); let updated = 0;
   for (let i = 0; i < Math.min(items.length, vectors.length); i++) {
@@ -114,7 +114,7 @@ async function embedNextUnembeddedMemories(env, limit = 8) {
   // next. It runs only in waitUntil, so old records gradually become semantic
   // searchable without delaying a live response.
   const rows = await env.DB.prepare(
-    "SELECT id,content FROM memories WHERE embedding_json IS NULL ORDER BY id ASC LIMIT ?"
+    "SELECT id,content FROM memories WHERE embedding_json IS NULL AND content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY id ASC LIMIT ?"
   ).bind(Math.round(clamp(limit, 1, 20, 8))).all();
   const items = rows.results || [];
   if (!items.length) return 0;
@@ -300,12 +300,15 @@ async function retrieveContext(env, x, ctx) {
     conceptSeen.add(key); concepts.push({name:concept.display_name,confidence:concept.confidence});
     if(concepts.length>=10) break;
   }
-  const [memoryCount,messageCount,summaryRow] = await Promise.all([
+  const [memoryCount,messageCount] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%'").bind(session.story_id,session.character_id).first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first(),
-    env.DB.prepare("SELECT summary FROM memory_summaries WHERE story_id=? AND character_id=?").bind(session.story_id,session.character_id).first()
+    env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first()
   ]);
-  return { sessionId,storyId:session.story_id,characterId:session.character_id,memories,relations,entities,concepts,activeSummary:summaryRow?.summary||"",retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:Number(memoryCount?.n||0),archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness };
+  // Rebuild the injected profile from the filtered live rows instead of trusting
+  // a possibly stale cached summary that may predate test-fixture quarantine.
+  const profileLayers = new Set(["core","character","relationship","world_lore","semantic"]);
+  const activeSummary = buildActiveSummary(visible.filter(memory => profileLayers.has(memory.layer)), 3200);
+  return { sessionId,storyId:session.story_id,characterId:session.character_id,memories,relations,entities,concepts,activeSummary,retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:Number(memoryCount?.n||0),archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness };
 }
 
 async function reserveAiBudget(env) {
