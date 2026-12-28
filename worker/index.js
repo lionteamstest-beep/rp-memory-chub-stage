@@ -320,7 +320,7 @@ async function processNextExtraction(env) {
       "Allowed layers: core, character, relationship, story, semantic, episodic, world_lore. " +
       "Do not infer hidden relationships, causes, promises, ownership, history, or outcomes. Preserve who said or knows each fact. " +
       "Exclude greetings, filler, transient gestures, atmosphere, guesses, hypotheticals, unconfirmed claims, OOC text and real-world personal details. " +
-      "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\\"memories\\":[]}. " +
+      "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\"memories\":[]}. " +
       "Output JSON only; escape quotes and newlines correctly.";
     const extractorModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
     const transcriptPrompt = "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript;
