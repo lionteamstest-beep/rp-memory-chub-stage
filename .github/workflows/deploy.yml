@@ -6,6 +6,7 @@ on:
     branches:
       - main  # Or any branch you use for releases
       - master
+      - experiment/prompt-memory-e2e-2026-12-28-memory-fix
     tags:
       - 'v*'
 

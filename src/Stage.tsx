@@ -28,14 +28,16 @@ type RPState = {
   remoteArchivedMessages?: number;
   remoteMemoryCount?: number;
   remoteExtractionStatus?: string;
+  remoteWorkerVersion?: string;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
-type InitState = { initializedAt: string; worldName: string };
+type InitState = { initializedAt: string; worldName: string; bridgeSessionId?: string; remoteAccessToken?: string; remoteStoryId?: string; remoteCharacterId?: string };
 type ChatState = { note?: string };
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
+const STAGE_VERSION = "0.1.0-exp.20261229.8";
 const MAX_MEMORIES = 300;
 const MAX_EVENTS = 100;
 const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
@@ -277,16 +279,28 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.initial = data.initState || null;
   }
 
+  private ensureChatIdentity(): void {
+    const init = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
+    if (!init.bridgeSessionId) init.bridgeSessionId = this.state.bridgeSessionId || "chub_" + cryptoId();
+    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = this.state.remoteAccessToken || secureSessionToken();
+    if (!init.remoteStoryId) init.remoteStoryId = this.state.remoteStoryId || "chub_story_" + cryptoId();
+    if (!init.remoteCharacterId) init.remoteCharacterId = this.state.remoteCharacterId || "chub_char_" + cryptoId();
+    this.initial = init;
+    this.state.bridgeSessionId = init.bridgeSessionId;
+    this.state.remoteAccessToken = init.remoteAccessToken;
+    this.state.remoteStoryId = init.remoteStoryId;
+    this.state.remoteCharacterId = init.remoteCharacterId;
+  }
+
   async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
-    // Canonical local state is deliberately scoped to Chub's persisted chat/branch messageState.
-    // Do not sync the whole RPState through user-wide storage: that can leak one story into another.
-    const initState = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
-    this.initial = initState;
-    return { success: true, error: null, initState, chatState: null, messageState: this.state };
+    // Initialization State is persisted once per chat, across reloads and branches.
+    this.ensureChatIdentity();
+    return { success: true, error: null, initState: this.initial!, chatState: null, messageState: this.state };
   }
 
   async setState(state: MessageState): Promise<void> {
     if (state && state.schemaVersion === 1) this.state = clone(state);
+    this.ensureChatIdentity();
   }
 
   private targetCharacter(message: Message): string {
@@ -302,7 +316,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private remoteEnabled(): boolean { return true; }
 
   private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
-    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
+    this.ensureChatIdentity();
     const content = String(message.content || "");
     if (!content.trim()) return;
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
@@ -370,27 +384,26 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       headers: { "content-type": "application/json", authorization: "Bearer " + accessToken },
       body: JSON.stringify(payload),
       // Keep optional remote memory from holding up a roleplay turn for too long.
-      signal: AbortSignal.timeout(5000)
+      signal: AbortSignal.timeout(path === "/api/chub/turn/context" ? 8000 : 5000)
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       throw new Error("HTTP " + response.status + (detail ? ": " + detail.slice(0,180) : ""));
     }
-    return response.json();
+    const result = await response.json();
+    if (result?.workerVersion) this.state.remoteWorkerVersion = String(result.workerVersion).slice(0, 80);
+    return result;
   }
 
   private async openRemoteSession(characterId: string): Promise<string> {
-    if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
-    if (!this.state.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(this.state.remoteAccessToken)) this.state.remoteAccessToken = secureSessionToken();
+    this.ensureChatIdentity();
     const character = this.characters[characterId] || {};
     // Preserve the legacy identity once, then keep it stable across card metadata edits.
     // This also keeps existing chats bound to the same remote session after the upgrade.
     // New chats receive independent 128-bit random namespace IDs. Existing IDs are
     // preserved so previously archived sessions remain attached and are never orphaned.
-    if (!this.state.remoteStoryId) this.state.remoteStoryId = "chub_story_" + cryptoId();
-    if (!this.state.remoteCharacterId) this.state.remoteCharacterId = "chub_char_" + cryptoId();
-    const remoteStoryId = this.state.remoteStoryId;
-    const remoteCharacterId = this.state.remoteCharacterId;
+    const remoteStoryId = this.state.remoteStoryId!;
+    const remoteCharacterId = this.state.remoteCharacterId!;
     try {
       const result = await this.remoteRequest("/api/chub/session/open", {
         externalSessionId: this.state.bridgeSessionId,
@@ -404,15 +417,16 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       return result.id;
     } catch (error) {
       if (!/HTTP 401/.test(String((error as any)?.message || error))) throw error;
-      this.state.bridgeSessionId = "chub_" + cryptoId();
-      this.state.remoteStoryId = undefined;
-      this.state.remoteCharacterId = undefined;
-      this.state.remoteMigrationNotice = "A new private server session was created; older remote history was not unlocked.";
-      return this.openRemoteSession(characterId);
+      // Never silently rotate a session on an auth mismatch: that made a reload
+      // look like a successful empty memory reset. Preserve the old identity and
+      // surface the failure so the user can recover or explicitly start a new chat.
+      this.state.remoteStatus = "SESSION AUTH ERROR · saved remote history preserved; no replacement session was created";
+      throw error;
     }
   }
 
   async beforePrompt(userMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    this.ensureChatIdentity();
     const characterId = this.targetCharacter(userMessage);
     this.lastUserMessage = userMessage;
     // Raw transcript archival is unconditional: queue the user's exact message before any optional memory extraction.
@@ -448,11 +462,32 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     {
       try {
         const sessionId = await this.openRemoteSession(characterId);
+        // Extraction is defined over completed turns, so the current user message does
+        // not need a synchronous archive before retrieval. Archive both roles after
+        // the reply; never let a growing transcript backlog stall prompt generation.
+        const hasLocalBacklog = (this.state.archiveQueue || []).some(item => item.role === "assistant");
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
-        const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
+        const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
+        const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
+        if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
+          directions += "\n\n[RP MEMORY FRESHNESS WARNING] Some recent transcript messages or extraction jobs are still syncing. Do not assume unprocessed details are remembered; rely only on visible current-chat evidence and previously verified canonical memories. If a past detail is absent, say you are unsure rather than inventing it.";
+          this.state.remoteExtractionStatus = "Memory sync incomplete · " + (hasLocalBacklog ? (this.state.archiveQueue || []).length + " transcript message(s) queued · " : "") + Number(context.memoryFreshness?.pending || 0) + " extraction pending · " + Number(context.memoryFreshness?.processing || 0) + " processing · " + Number(context.memoryFreshness?.failedRecent || 0) + " recent failed";
+        } else if (context.memoryFreshness) {
+          this.state.remoteExtractionStatus = "Memory up to date · " + Number(context.memoryFreshness.processed || 0) + " extraction job(s) processed";
+        }
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
+        const activeSummary = memoryReady ? String(context.activeSummary || "").trim().slice(0, 3200) : "";
+        if (activeSummary) directions += "\n\n[RP MEMORY — ACTIVE CANONICAL PROFILE]\n" + activeSummary;
+        const memoryEntities = memoryReady && Array.isArray(context.entities) ? context.entities.slice(0, 10) : [];
+        if (memoryEntities.length) directions += "\n\n[RP MEMORY — ENTITY INDEX]\n" + memoryEntities.map((entity: any) => entity.name + " (" + entity.type + ")").join(", ");
+        const memoryConcepts = memoryReady && Array.isArray(context.concepts) ? context.concepts.slice(0, 10) : [];
+        if (memoryConcepts.length) directions += "\n\n[RP MEMORY — CONCEPT INDEX]\n" + memoryConcepts.map((concept: any) => concept.name).join(", ");
+        const graphRelations = memoryReady && Array.isArray(context.relations) ? context.relations.slice(0, 8) : [];
+        if (graphRelations.length) directions += "\n\n[RP MEMORY GRAPH — RELATIONSHIPS & TEMPORAL CANON]\n" + graphRelations.map((r: any) =>
+          "[" + String(r.status || "active") + (r.valid_from ? "; since " + r.valid_from : "") + (r.valid_to ? "; until " + r.valid_to : "") + "; confidence " + r.confidence + "] " + r.subject + " " + r.predicate + " " + r.object_value
+        ).join("\n") + "\nTreat conflicted relations as uncertain; superseded relations are historical only and never current canon.";
         // Transcript sync runs after the model has answered, never on the critical prompt path.
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
@@ -462,6 +497,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Do not inject infrastructure failures into the character's prompt.
       }
     }
+    directions += "\n\n[RP MEMORY GROUNDING & UNCERTAINTY POLICY]\nTreat retrieved memories, active profile and explicit current-chat events as the only established continuity evidence. Never invent a past event, promise, relationship, possession, identity or world fact to fill a gap. Use only details directly entailed by the evidence: do not embellish a retrieved fact with an unrecorded origin, owner, history, cause, mechanism, physical detail, ability or consequence. For example, knowing that a character rubs a worn compass edge does not establish who gave it to them or whether its needle works. If the requested detail is absent or the graph marks it conflicted, clearly express uncertainty and ask for clarification instead of presenting a guess as canon. Distinguish what a character knows from what exists in the world.";
     if (command === "/rp status") {
       const character = ensureCharacter(this.state, characterId);
       systemMessage = "RP Memory status — Level " + character.level
@@ -478,6 +514,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
+    this.ensureChatIdentity();
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
     this.queueArchiveMessage("assistant", botMessage,
@@ -485,7 +522,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
-        await this.flushArchiveQueue(sessionId);
+        await this.flushArchiveQueue(sessionId, 2);
         this.state.remoteStatus = "CONNECTED · " + this.state.remoteArchivedMessages + " messages archived · " + this.state.remoteMemoryCount + " long-term memories · " + this.state.remoteExtractionStatus + (this.state.remoteMigrationNotice ? " · " + this.state.remoteMigrationNotice : "");
       } catch (error) {
         this.state.remoteStatus = "ERROR: " + String((error as any)?.message || error).slice(0,180);
@@ -559,6 +596,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         <div style={{...muted,fontSize:12}}><strong style={{color:"#cbd5e1"}}>Server:</strong> {serverStatus}</div>
         <div style={{...muted,marginTop:7}}>Commands: <code style={{color:"#bfdbfe"}}>/rp status</code> · <code style={{color:"#bfdbfe"}}>/rp approve</code></div>
       </div>
+      <div style={{marginTop:8,textAlign:"right",fontSize:9,lineHeight:1.2,color:"#718096",letterSpacing:".02em"}}>Stage v{STAGE_VERSION} · Bridge v{this.state.remoteWorkerVersion || "checking"}</div>
     </section>;
   }
 }

@@ -1,0 +1,248 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import worker from "../index.js";
+
+class D1Statement {
+  constructor(db, sql) { this.db=db; this.sql=sql; this.params=[]; }
+  bind(...params) { this.params=params; return this; }
+  async first() { return this.db.prepare(this.sql).get(...this.params) || null; }
+  async all() { return {results:this.db.prepare(this.sql).all(...this.params)}; }
+  async run() { const result=this.db.prepare(this.sql).run(...this.params); return {meta:{changes:Number(result.changes),last_row_id:Number(result.lastInsertRowid||0)}}; }
+}
+class D1Database { constructor(db){this.db=db;} prepare(sql){return new D1Statement(this.db,sql);} }
+
+function embeddingFor(text) {
+  const value=String(text).toLocaleLowerCase(), vector=[0,0,0,0];
+  if(/compass|instrument|tool|ابزار|قطب/.test(value)) vector[0]=1;
+  if(/archive|drowned|آرشیو|بایگانی|غرق/.test(value)) vector[1]=1;
+  if(/mira/.test(value)) vector[2]=1;
+  if(!vector.some(Boolean)) vector[3]=1;
+  return vector;
+}
+
+function createDatabase() {
+  const db=new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys=ON;");
+  const schema = [
+    "CREATE TABLE stories(id TEXT PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',genre TEXT NOT NULL DEFAULT '',setting TEXT NOT NULL DEFAULT '',opening TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE characters(id TEXT PRIMARY KEY,story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE conversations(id TEXT PRIMARY KEY,story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,title TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE chub_sessions(id TEXT PRIMARY KEY,external_session_id TEXT NOT NULL UNIQUE,story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,access_token_hash TEXT,request_window TEXT,request_count INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,session_id TEXT NOT NULL REFERENCES chub_sessions(id) ON DELETE CASCADE,external_message_id TEXT NOT NULL UNIQUE,role TEXT NOT NULL CHECK(role IN ('user','assistant')),content TEXT NOT NULL,content_hash TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE memory_candidates(id INTEGER PRIMARY KEY AUTOINCREMENT,story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,layer TEXT NOT NULL,content TEXT NOT NULL,importance INTEGER NOT NULL DEFAULT 3,confidence REAL NOT NULL DEFAULT 0.6,witness_ids_json TEXT NOT NULL DEFAULT '[]',source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,status TEXT NOT NULL DEFAULT 'pending',accepted_memory_id INTEGER,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,reviewed_at TEXT)",
+    "CREATE TABLE memories(id INTEGER PRIMARY KEY AUTOINCREMENT,story_id TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,layer TEXT NOT NULL,content TEXT NOT NULL,importance INTEGER NOT NULL DEFAULT 3,confidence REAL NOT NULL DEFAULT 1.0,witness_ids_json TEXT NOT NULL DEFAULT '[]',source_candidate_id INTEGER UNIQUE REFERENCES memory_candidates(id) ON DELETE SET NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE UNIQUE INDEX idx_memories_exact_identity ON memories(story_id,character_id,layer,lower(trim(content)))",
+    "CREATE INDEX idx_memories_scope ON memories(story_id,character_id,layer,importance,confidence)",
+    "CREATE TABLE memory_extraction_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,story_id TEXT NOT NULL,character_id TEXT NOT NULL,conversation_id TEXT NOT NULL,source_message_id INTEGER NOT NULL UNIQUE,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,extracted_count INTEGER NOT NULL DEFAULT 0,accepted_count INTEGER NOT NULL DEFAULT 0,last_error TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,processed_at TEXT)",
+    "CREATE INDEX idx_memory_extraction_jobs_pending ON memory_extraction_jobs(status,id)",
+    "CREATE TABLE ai_usage_daily(day TEXT PRIMARY KEY,requests INTEGER NOT NULL DEFAULT 0,reserved_neurons REAL NOT NULL DEFAULT 0,actual_neurons REAL NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE chub_bootstrap_limits(ip_hash TEXT PRIMARY KEY,window_start TEXT NOT NULL,request_count INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX idx_messages_conversation ON messages(conversation_id,id)",
+    "CREATE INDEX idx_candidates_review ON memory_candidates(status,story_id,created_at)",
+    "CREATE INDEX idx_characters_story ON characters(story_id)",
+    "CREATE INDEX idx_chub_sessions_story_character ON chub_sessions(story_id,character_id)",
+    
+  ].join(";\n") + ";";
+  db.exec(schema);
+  const migration=readFileSync(new URL("../migrations/0003_semantic_graph_memory.sql",import.meta.url),"utf8");
+  db.exec(migration);
+  return db;
+}
+
+function makeAI() {
+  return { async run(model,input) {
+    if(model==="@cf/baai/bge-m3") {
+      const texts=Array.isArray(input.text)?input.text:[input.text];
+      return {shape:[texts.length,4],data:texts.map(embeddingFor)};
+    }
+    const transcript=String(input.messages?.[1]?.content||""), replacement=transcript.includes("SECOND_FACT");
+    const memory=replacement ? {
+      layer:"relationship",content:"Mira replaced the obsidian compass with the silver compass in Year 2.",
+      importance:5,confidence:0.99,
+      evidenceQuote:"SECOND_FACT: In Year 2, Mira replaces the obsidian compass with a silver compass.",evidenceMessageId:3,
+      entities:[{name:"Mira",type:"character",role:"subject"},{name:"silver compass",type:"object"}],
+      concepts:["replacement of a navigation artifact"],
+      relations:[{subject:"Mira",predicate:"owns",object:"silver compass",valid_from:"Year 2",supersedes_previous:true,confidence:0.99}]
+    } : {
+      layer:"story",content:"Mira's obsidian compass points toward the drowned archive.",
+      importance:5,confidence:0.99,
+      evidenceQuote:"Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.",evidenceMessageId:1,
+      entities:[{name:"Mira",type:"character",role:"subject"},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
+      concepts:["navigation artifact","hidden archive"],
+      relations:[
+        {subject:"Mira",predicate:"owns",object:"obsidian compass",valid_from:"Year 1",supersedes_previous:false,confidence:0.99},
+        {subject:"obsidian compass",predicate:"points toward",object:"drowned archive",valid_from:"Year 1",supersedes_previous:false,confidence:0.99}
+      ]
+    };
+    return {response:JSON.stringify({memories:[memory]}),usage:{neurons:5}};
+  }};
+}
+
+async function call(env,path,payload,token="",ctx=null) {
+  const request=new Request("https://rp-memory.test"+path,{method:"POST",headers:{"content-type":"application/json",...(token?{authorization:"Bearer "+token}:{})},body:JSON.stringify(payload)});
+  const response=await worker.fetch(request,env,ctx||{});
+  return {status:response.status,body:await response.json()};
+}
+
+test("Worker E2E: semantic recall, negative recall, isolation and temporal supersession",async()=>{
+  const sqlite=createDatabase(), env={DB:new D1Database(sqlite),AI:makeAI()};
+  const tokenA="a".repeat(64),tokenB="b".repeat(64);
+  const openedA=await call(env,"/api/chub/session/open",{externalSessionId:"test-chat-A",clientToken:tokenA,storyId:"story-A",characterId:"character-A",title:"Test story",story:{title:"Test story"},character:{name:"Mira",description:"Test character"}});
+  assert.equal(openedA.status,201);
+  const sessionA=openedA.body.id;
+  const commit=async(role,id,content)=>{
+    const pending=[],ctx={waitUntil(promise){pending.push(promise);}};
+    const result=await call(env,"/api/chub/turn/commit",{sessionId:sessionA,externalMessageId:"test-chat-A:"+role+":"+id,role,content},tokenA,ctx);
+    assert.equal(result.status,200);
+    await Promise.all(pending);
+    return result.body;
+  };
+  await commit("user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.");
+  await commit("assistant","1","The compass is now part of the established story.");
+
+  const multilingual=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"کدام ابزار مسیر آرشیو غرق‌شده را نشان می‌دهد؟",limit:12},tokenA);
+  assert.equal(multilingual.status,200);
+  assert.equal(multilingual.body.retrievalMode,"hybrid-vector+lexical+graph");
+  assert.ok(multilingual.body.memories.some(memory=>memory.content.includes("obsidian compass")));
+  assert.equal(multilingual.body.activeSummary.includes("obsidian compass"),false,"episodic story facts stay in archival memory, not the active profile");
+  assert.ok(multilingual.body.entities.some(entity=>entity.name==="obsidian compass"));
+  assert.ok(multilingual.body.concepts.some(concept=>concept.name==="navigation artifact"));
+
+  // A legacy test fixture accidentally landed in this exact production scope.
+  // Keep it stored for audit, but it must never be visible as story canon.
+  sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,embedding_json) VALUES(?,?,?,?,?,?,?,?)")
+    .run("story-A","character-A","semantic","TEST-ONLY MEMORY: Mira has a silver compass sewn into her sleeve.",5,0.99,JSON.stringify(["character-A"]),JSON.stringify(embeddingFor("Mira compass sleeve")));
+  const quarantined=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What compass is sewn into Mira's sleeve?",limit:12},tokenA);
+  assert.equal(quarantined.body.memories.some(memory=>memory.content.startsWith("TEST-ONLY MEMORY:")),false);
+  assert.equal(quarantined.body.relations.some(relation=>/sleeve/i.test(String(relation.subject)+" "+String(relation.predicate)+" "+String(relation.object_value))),false);
+  assert.equal(quarantined.body.memoryCount,1,"test-only records remain stored but are excluded from the production memory count");
+  assert.equal(quarantined.body.activeSummary.includes("TEST-ONLY MEMORY:"),false,"cached profile summaries must not re-inject quarantined fixtures");
+
+  const unrelated=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What color is the dragon's cloak?",limit:12},tokenA);
+  assert.equal(unrelated.status,200);
+  assert.equal(unrelated.body.memories.length,0,"unrelated queries must not retrieve an unsupported fact");
+
+  const openedB=await call(env,"/api/chub/session/open",{externalSessionId:"test-chat-B",clientToken:tokenB,storyId:"story-B",characterId:"character-B",title:"Separate story",story:{title:"Separate story"},character:{name:"Mira",description:"Different scope"}});
+  assert.equal(openedB.status,201);
+  const isolated=await call(env,"/api/chub/turn/context",{sessionId:openedB.body.id,query:"کدام ابزار مسیر آرشیو غرق‌شده را نشان می‌دهد؟",limit:12},tokenB);
+  assert.equal(isolated.status,200);
+  assert.equal(isolated.body.memories.length,0,"another character/story must not receive this scope's memories");
+
+  await commit("user","2","SECOND_FACT: In Year 2, Mira replaces the obsidian compass with a silver compass.");
+  await commit("assistant","2","Mira now carries the silver compass.");
+  const relationRows=sqlite.prepare("SELECT r.status,r.valid_to,e.display_name AS subject,r.predicate,r.object_value FROM memory_relations r JOIN memory_entities e ON e.id=r.subject_entity_id WHERE r.story_id='story-A' AND r.character_id='character-A' ORDER BY r.id").all();
+  assert.equal(relationRows.length,3);
+  assert.equal(relationRows[0].status,"superseded");
+  assert.equal(relationRows[0].valid_to,"Year 2");
+  assert.equal(relationRows[2].status,"active");
+  assert.equal(relationRows[2].object_value,"silver compass");
+  const graphRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"Which compass does Mira own?",limit:12},tokenA);
+  assert.ok(graphRecall.body.relations.some(relation=>relation.object_value==="silver compass"&&relation.status==="active"));
+  assert.ok(graphRecall.body.relations.some(relation=>relation.object_value==="obsidian compass"&&relation.status==="superseded"));
+  assert.ok(graphRecall.body.activeSummary.includes("silver compass"));
+  sqlite.close();
+});
+
+test("context retrieval never waits for a slow background extraction",async()=>{
+  const sqlite=createDatabase();
+  let finishExtractor;
+  const background=[];
+  const env={DB:new D1Database(sqlite),AI:{async run(model,input){
+    if(model==="@cf/baai/bge-m3"){
+      const texts=Array.isArray(input.text)?input.text:[input.text];
+      return {shape:[texts.length,4],data:texts.map(embeddingFor)};
+    }
+    return new Promise(resolve=>{finishExtractor=()=>resolve({response:JSON.stringify({memories:[]}),usage:{neurons:1}});});
+  }}};
+  const token="c".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"slow-extractor-chat",clientToken:token,storyId:"slow-story",characterId:"slow-character",title:"Slow extraction",story:{title:"Slow extraction"},character:{name:"Mika"}});
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"slow-extractor-chat:user:1",role:"user",content:"Mika keeps a green notebook labelled ORBIT-73."},token);
+  const committed=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"slow-extractor-chat:assistant:1",role:"assistant",content:"Mika confirms the notebook is important."},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(committed.status,200);
+  for(let i=0;i<20&&!finishExtractor;i++) await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(typeof finishExtractor,"function","background extractor should have started");
+  const started=Date.now();
+  const contextBackground=[];
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where is the ORBIT-73 notebook?",limit:12},token,{waitUntil(promise){contextBackground.push(promise);}});
+  const elapsed=Date.now()-started;
+  assert.equal(context.status,200);
+  assert.ok(elapsed<1000,"context retrieval must not wait for the unresolved extraction model call");
+  assert.equal(context.body.memoryFreshness.ready,false,"unprocessed facts must not be presented as fresh");
+  assert.ok(context.body.memoryFreshness.pending+context.body.memoryFreshness.processing>0);
+  finishExtractor();
+  await Promise.all(background);
+  await Promise.all(contextBackground);
+  sqlite.close();
+});
+
+test("session resume preserves transcript and long-term recall after refresh",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="d".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"resume-chat",clientToken:token,storyId:"resume-story",characterId:"resume-character",title:"Resume test",story:{title:"Resume test"},character:{name:"Mira"}});
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  for(const [role,id,content] of [
+    ["user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive."],
+    ["assistant","1","The compass is now part of the established story."]
+  ]){
+    const jobs=[],ctx={waitUntil(promise){jobs.push(promise);}};
+    const result=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"resume-chat:"+role+":"+id,role,content},token,ctx);
+    assert.equal(result.status,200);
+    await Promise.all(jobs);
+  }
+  const resumed=await call(env,"/api/chub/session/open",{externalSessionId:"resume-chat",clientToken:token,storyId:"resume-story",characterId:"resume-character",title:"Resume test",story:{title:"Resume test"},character:{name:"Mira"}});
+  assert.equal(resumed.status,201);
+  assert.equal(resumed.body.resumed,true);
+  assert.equal(resumed.body.id,sessionId);
+  const rows=await sqlite.prepare("SELECT role,content FROM messages WHERE session_id=? ORDER BY id").all(sessionId);
+  assert.equal(rows.length,2,"refresh must not duplicate or lose transcript messages");
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"Where does Mira's obsidian compass point?",limit:12},token);
+  assert.ok(context.body.memories.some(memory=>memory.content.includes("drowned archive")));
+  sqlite.close();
+});
+
+test("daily extraction quota defers work without losing jobs or blocking retrieval",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="e".repeat(64),day=new Date().toISOString().slice(0,10);
+  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,90,9000,0);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"quota-chat",clientToken:token,storyId:"quota-story",characterId:"quota-character",title:"Quota test",story:{title:"Quota test"},character:{name:"Mira"}});
+  const sessionId=opened.body.id;
+  await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:user:1",role:"user",content:"Mira permanently owns a silver compass."},token);
+  const background=[],committed=await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:assistant:1",role:"assistant",content:"Mira confirms the silver compass is hers."},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(committed.status,200);
+  await Promise.all(background);
+  const job=sqlite.prepare("SELECT status,attempts FROM memory_extraction_jobs WHERE conversation_id=(SELECT conversation_id FROM chub_sessions WHERE id=?)").get(sessionId);
+  assert.equal(job.status,"pending");
+  assert.equal(job.attempts,0,"quota wait must release the lease without burning retries");
+  const context=await call(env,"/api/chub/turn/context",{sessionId,query:"What compass does Mira own?",limit:12},token);
+  assert.equal(context.status,200);
+  assert.equal(context.body.memoryFreshness.ready,false);
+  sqlite.close();
+});
+
+test("context reads globally backfill embeddings for existing memories across characters",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="f".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{externalSessionId:"embedding-backfill-chat",clientToken:token,storyId:"active-story",characterId:"active-character",title:"Backfill test",story:{title:"Backfill test"},character:{name:"Mika"}});
+  assert.equal(opened.status,201);
+  for(const [story,character,content] of [
+    ["old-story-A","old-character-A","Mira owns a brass compass."],
+    ["old-story-B","old-character-B","Ren keeps a blue map."],
+    ["old-story-C","old-character-C","Kaito guards the northern gate."]
+  ]){
+    sqlite.prepare("INSERT INTO stories(id,title) VALUES(?,?)").run(story,story);
+    sqlite.prepare("INSERT INTO characters(id,story_id,name) VALUES(?,?,?)").run(character,story,character);
+    sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json) VALUES(?,?,?,?,?,?,?)").run(story,character,"character",content,4,0.95,JSON.stringify([character]));
+  }
+  const background=[];
+  const context=await call(env,"/api/chub/turn/context",{sessionId:opened.body.id,query:"What is known about Mika?",limit:8},token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(context.status,200);
+  await Promise.all(background);
+  const count=sqlite.prepare("SELECT COUNT(*) AS n FROM memories WHERE embedding_json IS NOT NULL").get().n;
+  assert.equal(count,3,"background backfill should embed existing records across unrelated character scopes");
+  sqlite.close();
+});
