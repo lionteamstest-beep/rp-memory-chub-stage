@@ -295,7 +295,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
     // Initialization State is persisted once per chat, across reloads and branches.
     this.ensureChatIdentity();
-    return { success: true, error: null, initState: this.initial, chatState: null, messageState: this.state };
+    return { success: true, error: null, initState: this.initial!, chatState: null, messageState: this.state };
   }
 
   async setState(state: MessageState): Promise<void> {
