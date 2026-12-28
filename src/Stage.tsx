@@ -18,6 +18,7 @@ type RPState = {
   ruleMatches: Record<string, boolean>;
   events: Array<{ id: string; description: string; createdAt: string }>;
   bridgeSessionId?: string;
+  remoteAccessToken?: string;
   remoteStoryId?: string;
   remoteCharacterId?: string;
   remoteStatus?: string;
@@ -218,7 +219,16 @@ function addModelMemories(state: RPState, items: any[]): void {
   }
   state.memories = state.memories.slice(-MAX_MEMORIES);
 }
-function cryptoId(): string { return "rp_" + Math.random().toString(36).slice(2,12); }
+function cryptoId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return "rp_" + Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+}
+function secureSessionToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+}
 function stableHash(value: string): string {
   let hash = 2166136261;
   for (let i = 0; i < value.length; i++) { hash ^= value.charCodeAt(i); hash = Math.imul(hash, 16777619); }
@@ -281,10 +291,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   private remoteBaseUrl(): string {
-    return String(this.config.remoteMemoryUrl || "https://rp-memory-chub-bridge.lionteamstest.workers.dev").trim().replace(/\/+$/, "");
+    return "https://rp-memory-chub-bridge.lionteamstest.workers.dev";
   }
 
-  private remoteEnabled(): boolean { return !!this.config.remoteMemoryToken; }
+  private remoteEnabled(): boolean { return true; }
 
   private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
@@ -347,9 +357,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   private async remoteRequest(path: string, payload: any): Promise<any> {
     const base = this.remoteBaseUrl();
+    const legacyToken = path === "/api/chub/session/open" ? this.config.remoteMemoryToken : "";
+    const accessToken = legacyToken || this.state.remoteAccessToken || "";
     const response = await fetch(base + path, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer " + this.config.remoteMemoryToken },
+      headers: { "content-type": "application/json", authorization: "Bearer " + accessToken },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000)
     });
@@ -361,8 +373,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   private async openRemoteSession(characterId: string): Promise<string> {
-    if (!this.remoteEnabled()) return "";
     if (!this.state.bridgeSessionId) this.state.bridgeSessionId = "chub_" + cryptoId();
+    if (!this.state.remoteAccessToken) this.state.remoteAccessToken = secureSessionToken();
     const character = this.characters[characterId] || {};
     // Preserve the legacy identity once, then keep it stable across card metadata edits.
     // This also keeps existing chats bound to the same remote session after the upgrade.
@@ -375,6 +387,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     const remoteCharacterId = this.state.remoteCharacterId;
     const result = await this.remoteRequest("/api/chub/session/open", {
       externalSessionId: this.state.bridgeSessionId,
+      clientToken: this.state.remoteAccessToken,
       storyId: remoteStoryId,
       characterId: remoteCharacterId,
       title: this.state.world.name,
@@ -419,10 +432,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       "Set timeAdvanceMinutes only when elapsed in-world time is explicit; do not guess. Only patch state when the story explicitly establishes a change. New rules remain proposals until /rp approve.",
       "If no persistent update is warranted, do not emit a block."
     ].join("\n");
-    if (!this.remoteEnabled()) {
-      this.state.remoteStatus = "CONFIG MISSING: private access token";
-    }
-    if (this.remoteEnabled()) {
+    {
       try {
         const sessionId = await this.openRemoteSession(characterId);
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
