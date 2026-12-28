@@ -294,14 +294,14 @@ async function processNextExtraction(env) {
   }
 }
 
-async function queueAndProcessExtraction(env, session, sourceMessageId) {
+async function queueExtraction(env, session, sourceMessageId) {
   await env.DB.prepare(
     "INSERT OR IGNORE INTO memory_extraction_jobs(story_id,character_id,conversation_id,source_message_id,status) VALUES(?,?,?,?, 'pending')"
   ).bind(session.story_id, session.character_id, session.conversation_id, sourceMessageId).run();
-  return processNextExtraction(env);
+  return { status: "queued" };
 }
 
-async function commitMessage(env, x) {
+async function commitMessage(env, x, ctx) {
   const sessionId = clean(x.sessionId, 300);
   const session = await env.DB.prepare("SELECT * FROM chub_sessions WHERE id=?").bind(sessionId).first();
   if (!session) fail("Session not found", 404);
@@ -348,7 +348,14 @@ async function commitMessage(env, x) {
     }
   }
   await env.DB.prepare("UPDATE chub_sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(sessionId).run();
-  const extraction = role === "assistant" ? await queueAndProcessExtraction(env, session, messageId) : null;
+  const extraction = role === "assistant" ? await queueExtraction(env, session, messageId) : null;
+  // Never wait for Workers AI during the Chub response lifecycle. Transcript writes
+  // complete first; extraction runs in the background and can be retried independently.
+  if (role === "assistant" && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(processNextExtraction(env).catch(error => {
+      console.error("RP Memory background extraction failed:", String(error?.message || error));
+    }));
+  }
   const [messageCount, memoryCount] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=?").bind(session.story_id, session.character_id).first()
@@ -395,7 +402,7 @@ async function listMemories(env, url) {
   const rows = await query.all();
   return { memories: rows.results || [] };
 }
-async function handle(request, env) {
+async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   if (request.method === "OPTIONS") return response({}, 204, request.headers.get("origin"));
@@ -406,7 +413,7 @@ async function handle(request, env) {
     if (path.startsWith("/api/chub/")) await authorizeSession(request, env, x);
     else if (path.startsWith("/api/")) await authorized(request, env);
     if (path === "/api/chub/turn/context") return response(await retrieveContext(env, x), 200);
-    if (path === "/api/chub/turn/commit") return response(await commitMessage(env, x), 200);
+    if (path === "/api/chub/turn/commit") return response(await commitMessage(env, x, ctx), 200);
     if (path === "/api/memory-candidates/accept") return response(await reviewCandidate(env, x, "accepted"), 200);
     if (path === "/api/memory-candidates/reject") return response(await reviewCandidate(env, x, "rejected"), 200);
   }
@@ -416,8 +423,8 @@ async function handle(request, env) {
   return response({ error: "Not found" }, 404);
 }
 export default {
-  async fetch(request, env) {
-    try { return await handle(request, env); }
+  async fetch(request, env, ctx) {
+    try { return await handle(request, env, ctx); }
     catch (e) {
       const status = Number(e && e.status) || 500;
       if (status >= 500) console.error("RP Memory bridge error:", e && e.message);
