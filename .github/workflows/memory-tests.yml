@@ -1,0 +1,27 @@
+name: RP Memory architecture tests
+
+on:
+  push:
+    branches:
+      - 'experiment/**'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  memory-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test worker/tests/*.test.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '21.7.1'
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
