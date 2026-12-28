@@ -453,7 +453,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       try {
         const sessionId = await this.openRemoteSession(characterId);
         // Commit the current player message before asking the bridge to retrieve.
-        // This lets the bridge extract both sides of the previous and current turns.
+        // The bridge extracts both roles together from each completed turn; the latest player message is archived before retrieval.
         await this.flushArchiveQueue(sessionId, 10);
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
