@@ -37,7 +37,7 @@ type ChatState = { note?: string };
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
-const STAGE_VERSION = "0.1.0-exp.20261228.4";
+const STAGE_VERSION = "0.1.0-exp.20261228.5";
 const MAX_MEMORIES = 300;
 const MAX_EVENTS = 100;
 const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
@@ -372,7 +372,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       headers: { "content-type": "application/json", authorization: "Bearer " + accessToken },
       body: JSON.stringify(payload),
       // Keep optional remote memory from holding up a roleplay turn for too long.
-      signal: AbortSignal.timeout(5000)
+      signal: AbortSignal.timeout(path === "/api/chub/turn/context" ? 25000 : 5000)
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
@@ -452,8 +452,17 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     {
       try {
         const sessionId = await this.openRemoteSession(characterId);
+        // Commit the current player message before asking the bridge to retrieve.
+        // This lets the bridge extract both sides of the previous and current turns.
+        await this.flushArchiveQueue(sessionId, 10);
         const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
         const memories = (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35);
+        if (context.memoryFreshness && context.memoryFreshness.ready === false) {
+          directions += "\n\n[RP MEMORY FRESHNESS WARNING] Recent messages are archived but some extraction jobs are still pending or failed. Do not assume unprocessed details are remembered; rely only on visible current-turn evidence and retrieved canonical memories. If a past detail is not present, say you are unsure rather than inventing it.";
+          this.state.remoteExtractionStatus = "Memory sync incomplete · " + Number(context.memoryFreshness.pending || 0) + " pending · " + Number(context.memoryFreshness.failedRecent || 0) + " recent failed";
+        } else if (context.memoryFreshness) {
+          this.state.remoteExtractionStatus = "Memory up to date · " + Number(context.memoryFreshness.processed || 0) + " extraction job(s) processed";
+        }
         if (Number.isFinite(Number(context.memoryCount))) this.state.remoteMemoryCount = Number(context.memoryCount);
         if (Number.isFinite(Number(context.archivedMessages))) this.state.remoteArchivedMessages = Number(context.archivedMessages);
         if (memories.length) directions += "\n\n[RP MEMORY SERVER — RETRIEVED CANONICAL FACTS; RESPECT CHARACTER POV]\n" + memories.map((m: any) => "[" + m.layer + "; confidence " + m.confidence + "] " + m.content).join("\n");
