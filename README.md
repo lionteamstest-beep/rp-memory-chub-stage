@@ -33,8 +33,10 @@ The bridge applies per-session request limits and a bootstrap limit for new sess
 ## Isolation
 
 - Canonical local state is stored in Chub `messageState`, scoped to each chat/branch.
-- Remote sessions are bound to a story and character identity derived from the chat session and character card.
-- Extracted facts are scoped to the active character's POV to avoid accidental cross-character disclosure.
+- Every new chat receives independent cryptographically random story and character namespace IDs; existing IDs are preserved so older sessions are not orphaned.
+- The bridge verifies that every archived message ID belongs to its authenticated chat session. A client cannot submit another chat's transcript under its own session.
+- Extracted facts are server-scoped to the authenticated character's POV; clients cannot inject wildcard or other-character witness IDs.
+- Chat responses do not wait for Workers AI extraction. Transcript writes complete first, while extraction runs in the Worker background and failed/stale jobs remain retryable.
 
 ## Bridge deployment
 
