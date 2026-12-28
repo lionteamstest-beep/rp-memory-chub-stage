@@ -198,7 +198,7 @@ test("session resume preserves transcript and long-term recall after refresh",as
 test("daily extraction quota defers work without losing jobs or blocking retrieval",async()=>{
   const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
   const token="e".repeat(64),day=new Date().toISOString().slice(0,10);
-  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,30,4800,0);
+  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,90,9000,0);
   const opened=await call(env,"/api/chub/session/open",{externalSessionId:"quota-chat",clientToken:token,storyId:"quota-story",characterId:"quota-character",title:"Quota test",story:{title:"Quota test"},character:{name:"Mira"}});
   const sessionId=opened.body.id;
   await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:user:1",role:"user",content:"Mira permanently owns a silver compass."},token);
