@@ -274,7 +274,7 @@ async function reserveAiBudget(env) {
 
 export function parseExtractorJson(output) {
   let text = String(output || "").trim();
-  text = text.replace(/^\`\`\`(?:json)?\\s*/i, "").replace(/\\s*\`\`\`$/, "");
+  text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   const first = text.indexOf("{");
   const last = text.lastIndexOf("}");
   if (first < 0 || last <= first) throw new Error("AI extractor output is incomplete JSON");
