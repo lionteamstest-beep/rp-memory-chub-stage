@@ -459,7 +459,7 @@ async function drainExtractionQueue(env, maxJobs = 2, conversationId = null) {
 async function drainConversationExtractions(env, conversationId, maxJobs = 4) {
   const drained = await drainExtractionQueue(env, maxJobs, conversationId);
   const [pending, failed] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='pending'").bind(conversationId).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='pending' AND source_message_id >= COALESCE((SELECT MAX(id)-12 FROM messages WHERE conversation_id=?),0)").bind(conversationId,conversationId).first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM memory_extraction_jobs WHERE conversation_id=? AND status='failed' AND source_message_id >= COALESCE((SELECT MAX(id)-12 FROM messages WHERE conversation_id=?),0)").bind(conversationId,conversationId).first()
   ]);
   const pendingCount = Number(pending?.n || 0), failedRecent = Number(failed?.n || 0);
