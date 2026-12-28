@@ -4,6 +4,7 @@ import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, 
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
+const WORKER_VERSION = "0.1.0-exp.20261228.2";
 
 function response(data, status, origin) {
   const headers = {
@@ -17,7 +18,8 @@ function response(data, status, origin) {
     "access-control-max-age": "86400"
   };
   const code = status || 200;
-  return new Response(code === 204 ? null : JSON.stringify(data), { status: code, headers });
+  const payload = data && typeof data === "object" && !Array.isArray(data) ? { ...data, workerVersion: WORKER_VERSION } : data;
+  return new Response(code === 204 ? null : JSON.stringify(payload), { status: code, headers });
 }
 function fail(message, status) { const e = new Error(message); e.status = status || 400; throw e; }
 function clean(value, max) {
@@ -270,9 +272,17 @@ async function reserveAiBudget(env) {
   return !!row;
 }
 
+export function parseExtractorJson(output) {
+  let text = String(output || "").trim();
+  text = text.replace(/^\`\`\`(?:json)?\\s*/i, "").replace(/\\s*\`\`\`$/, "");
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first < 0 || last <= first) throw new Error("AI extractor output is incomplete JSON");
+  return JSON.parse(text.slice(first, last + 1));
+}
+
 async function processNextExtraction(env) {
   if (!env.AI || typeof env.AI.run !== "function") return { status: "unavailable" };
-  // Recover jobs abandoned by a terminated Worker invocation.
   await env.DB.prepare(
     "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, " +
     "last_error=COALESCE(last_error,'Recovered abandoned extraction lease') " +
@@ -282,7 +292,6 @@ async function processNextExtraction(env) {
     "SELECT * FROM memory_extraction_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1"
   ).first();
   if (!pending) return { status: "idle" };
-  // Claim before reserving quota so concurrent requests cannot waste the daily allowance.
   const job = await env.DB.prepare(
     "UPDATE memory_extraction_jobs SET status='processing',attempts=attempts+1,processed_at=CURRENT_TIMESTAMP " +
     "WHERE id=? AND status='pending' RETURNING *"
@@ -293,7 +302,7 @@ async function processNextExtraction(env) {
       "UPDATE memory_extraction_jobs SET status='pending',attempts=MAX(0,attempts-1),processed_at=NULL " +
       "WHERE id=? AND status='processing'"
     ).bind(job.id).run();
-    return { status: "quota_wait" };
+    return { status: "quota_wait", jobId: Number(job.id) };
   }
 
   try {
@@ -302,20 +311,19 @@ async function processNextExtraction(env) {
     ).bind(job.conversation_id).all();
     const transcript = (rows.results || []).reverse().map(row =>
       (row.role === "assistant" ? "CHARACTER" : "PLAYER") + ": " + String(row.content || "").slice(0, 1200)
-    ).join("\n").slice(-2500);
+    ).join("\\n").slice(-2500);
 
     const systemPrompt =
-      "You are the long-term memory curator for a roleplay world. Extract only explicit, durable, story-relevant facts from the supplied transcript. " +
-      "Return ONLY JSON: {\"memories\":[{\"layer\":\"core|character|relationship|story|semantic|episodic|world_lore\",\"content\":\"one atomic standalone fact\",\"importance\":2,\"confidence\":0.9,\"entities\":[{\"name\":\"exact entity\",\"type\":\"character|location|object|faction|event\",\"role\":\"subject\"}],\"concepts\":[\"abstract concept\"],\"relations\":[{\"subject\":\"entity\",\"predicate\":\"relation\",\"object\":\"entity or value\",\"valid_from\":\"optional story time\",\"valid_to\":null,\"supersedes_previous\":false,\"confidence\":0.9}]}]}. " +
-      "Extract up to 6 facts. Preserve exact identities, roles, chronology, causes, promises, commitments, preferences, relationship changes and world canon. " +
-      "Entity names must match the transcript. Concepts are reusable abstractions, not generic keywords. Relations must be explicit directional subject-predicate-object facts; never infer hidden relationships. " +
-      "Use supersedes_previous=true only when the transcript clearly establishes that a previously stored fact changed or was corrected. Do not silently overwrite contradictions. " +
+      "You are a long-term memory curator. Extract only explicit, durable, story-relevant facts from the transcript. " +
+      "Return one valid JSON object with a memories array. Each item MUST contain only: layer, content, importance, confidence. " +
+      "Optional fields: entities, concepts, relations. Use at most 4 atomic facts. Keep each content concise and standalone. " +
+      "Allowed layers: core, character, relationship, story, semantic, episodic, world_lore. " +
+      "Do not infer hidden relationships, causes, promises, ownership, history, or outcomes. Preserve who said or knows each fact. " +
       "Exclude greetings, filler, transient gestures, atmosphere, guesses, hypotheticals, unconfirmed claims, OOC text and real-world personal details. " +
-      "Do not convert intentions into guaranteed outcomes; store them as statements or promises. Distinguish player from character and preserve who knows each fact. " +
-      "Facts must be understandable months later without the transcript. Importance 2=supporting, 3=continuity, 4=major identity/relationship/story, 5=critical canon. Confidence 0.8-1 only when directly supported. " +
-      "If no durable fact exists, return {\"memories\":[]}. No markdown.";
+      "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\\"memories\\":[]}. " +
+      "Output JSON only; escape quotes and newlines correctly.";
     const extractorModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-    const transcriptPrompt = "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript;
+    const transcriptPrompt = "Character ID: " + job.character_id + "\\nRecent transcript:\\n" + transcript;
     const readExtractorOutput = (response) => typeof response?.response === "string"
       ? response.response
       : response?.response && typeof response.response === "object"
@@ -323,67 +331,91 @@ async function processNextExtraction(env) {
         : typeof response?.choices?.[0]?.message?.content === "string"
           ? response.choices[0].message.content
           : "";
-    let result = await env.AI.run(extractorModel, {
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: transcriptPrompt }
-      ],
-      // The previous 350-token ceiling truncated otherwise valid JSON for
-      // multi-fact transcripts, causing "Unterminated string in JSON".
-      max_tokens: 700,
-      temperature: 0.1,
+    const runExtractor = (system, user, maxTokens) => env.AI.run(extractorModel, {
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+      max_tokens: maxTokens,
+      temperature: 0,
       response_format: { type: "json_object" }
     });
+
+    let result = await runExtractor(systemPrompt, transcriptPrompt, 1100);
     let output = readExtractorOutput(result);
     if (!output) throw new Error("AI extractor returned no JSON content");
     let parsed;
     try {
-      parsed = JSON.parse(output);
+      parsed = parseExtractorJson(output);
     } catch (firstError) {
-      // Retry once with a deliberately smaller schema instead of permanently
-      // failing the extraction job on a truncated or malformed first response.
-      const retrySchema = JSON.stringify({ memories: [{ layer: "character|relationship|story|semantic|episodic|world_lore|core", content: "one concise standalone fact", importance: 3, confidence: 0.9, entities: [], concepts: [], relations: [] }] });
-      const retryPrompt = "Extract at most 3 explicit durable facts from this transcript. Return ONLY valid compact JSON in exactly this shape: " + retrySchema + ". No markdown or explanation. Escape quotation marks and newlines correctly. If no durable facts, return " + JSON.stringify({ memories: [] }) + ".\\n" + transcriptPrompt;
-      result = await env.AI.run(extractorModel, {
-        messages: [
-          { role: "system", content: "You output syntactically valid JSON only. Never truncate a JSON string. Keep the response concise." },
-          { role: "user", content: retryPrompt }
-        ],
-        max_tokens: 500,
-        temperature: 0,
-        response_format: { type: "json_object" }
-      });
+      // The fallback deliberately requests fewer fields and fewer facts. This
+      // prevents optional graph metadata from consuming the token budget and
+      // truncating the JSON envelope again.
+      const retrySchema = JSON.stringify({ memories: [{ layer: "character", content: "one concise standalone fact", importance: 3, confidence: 0.9 }] });
+      const retryPrompt =
+        "Extract at most 2 explicit durable facts. Return ONLY valid compact JSON in exactly this minimal shape: " +
+        retrySchema + ". Include only layer, content, importance, confidence. No entities, concepts, relations, markdown or explanation. " +
+        "If no durable fact exists, return " + JSON.stringify({ memories: [] }) + ".\\n" + transcriptPrompt;
+      result = await runExtractor(
+        "Return syntactically valid compact JSON only. Never add fields or truncate a string. Keep facts short.",
+        retryPrompt,
+        800
+      );
       output = readExtractorOutput(result);
       if (!output) throw new Error("AI extractor retry returned no JSON content");
       try {
-        parsed = JSON.parse(output);
+        parsed = parseExtractorJson(output);
       } catch (retryError) {
-        throw new Error("AI extractor returned invalid JSON after retry: " + String(retryError?.message || retryError).slice(0, 180));
+        throw new Error(
+          "AI extractor returned invalid JSON after compact retry; first: " +
+          String(firstError?.message || firstError).slice(0, 90) +
+          "; retry: " + String(retryError?.message || retryError).slice(0, 120)
+        );
       }
     }
-    const items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({ ...item, content: clean(item?.content, 1200), importance: Math.round(Number(item?.importance)), confidence: Number(item?.confidence) })).filter(item => item && LAYERS.has(item.layer) && item.content.length >= 15 && Number.isFinite(item.importance) && item.importance >= 2 && item.importance <= 5 && Number.isFinite(item.confidence) && item.confidence >= 0.8 && item.confidence <= 1);
+    const items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({
+      ...item,
+      content: clean(item?.content, 1200),
+      importance: Math.round(Number(item?.importance)),
+      confidence: Number(item?.confidence)
+    })).filter(item =>
+      item && LAYERS.has(item.layer) && item.content.length >= 15 &&
+      Number.isFinite(item.importance) && item.importance >= 2 && item.importance <= 5 &&
+      Number.isFinite(item.confidence) && item.confidence >= 0.8 && item.confidence <= 1
+    );
     let extractedCount = 0, acceptedCount = 0;
-    const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => { console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error)); return []; });
-    const existingResult = await env.DB.prepare("SELECT id,layer,content,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY id DESC LIMIT 500").bind(job.story_id,job.character_id).all();
+    const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => {
+      console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error));
+      return [];
+    });
+    const existingResult = await env.DB.prepare(
+      "SELECT id,layer,content,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY id DESC LIMIT 500"
+    ).bind(job.story_id, job.character_id).all();
     const knownMemories = existingResult.results || [];
-    for (let index=0; index<items.length; index++) {
-      const item=items[index], content=item.content, vector=vectors[index]||null;
-      const sameLayer=knownMemories.filter(memory=>memory.layer===item.layer);
-      if(isNearDuplicate(content,vector,sameLayer,0.94).duplicate) continue;
-      const inserted=await env.DB.prepare("INSERT OR IGNORE INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(job.story_id,job.character_id,job.conversation_id,item.layer,content,item.importance,item.confidence,JSON.stringify([job.character_id]),job.source_message_id,"pending").run();
-      if(Number(inserted.meta?.changes||0)>0){
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index], content = item.content, vector = vectors[index] || null;
+      const sameLayer = knownMemories.filter(memory => memory.layer === item.layer);
+      if (isNearDuplicate(content, vector, sameLayer, 0.94).duplicate) continue;
+      const inserted = await env.DB.prepare(
+        "INSERT OR IGNORE INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,?)"
+      ).bind(job.story_id, job.character_id, job.conversation_id, item.layer, content, item.importance, item.confidence, JSON.stringify([job.character_id]), job.source_message_id, "pending").run();
+      if (Number(inserted.meta?.changes || 0) > 0) {
         extractedCount++;
-        const candidate=await env.DB.prepare("SELECT id,status,accepted_memory_id FROM memory_candidates WHERE source_message_id=? AND layer=? AND content=? ORDER BY id DESC LIMIT 1").bind(job.source_message_id,item.layer,content).first();
-        if(candidate?.status==="accepted"&&candidate.accepted_memory_id){
-          const memoryId=Number(candidate.accepted_memory_id); acceptedCount++;
-          if(vector?.length) await env.DB.prepare("UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?").bind(JSON.stringify(vector),"@cf/baai/bge-m3",memoryId).run();
-          await persistGraphFacts(env,{storyId:job.story_id,characterId:job.character_id},memoryId,job.source_message_id,item);
-          knownMemories.push({id:memoryId,layer:item.layer,content,embedding_json:vector?.length?JSON.stringify(vector):null});
+        const candidate = await env.DB.prepare(
+          "SELECT id,status,accepted_memory_id FROM memory_candidates WHERE source_message_id=? AND layer=? AND content=? ORDER BY id DESC LIMIT 1"
+        ).bind(job.source_message_id, item.layer, content).first();
+        if (candidate?.status === "accepted" && candidate.accepted_memory_id) {
+          const memoryId = Number(candidate.accepted_memory_id);
+          acceptedCount++;
+          if (vector?.length) await env.DB.prepare(
+            "UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?"
+          ).bind(JSON.stringify(vector), "@cf/baai/bge-m3", memoryId).run();
+          await persistGraphFacts(env, { storyId: job.story_id, characterId: job.character_id }, memoryId, job.source_message_id, item);
+          knownMemories.push({ id: memoryId, layer: item.layer, content, embedding_json: vector?.length ? JSON.stringify(vector) : null });
         }
       }
     }
-    await embedUnembeddedMemories(env,job.story_id,job.character_id).catch(error=>console.warn("RP Memory embedding backfill deferred:",String(error?.message||error)));
-    await refreshActiveSummary(env,job.story_id,job.character_id);
+    await embedUnembeddedMemories(env, job.story_id, job.character_id).catch(error =>
+      console.warn("RP Memory embedding backfill deferred:", String(error?.message || error))
+    );
+    await refreshActiveSummary(env, job.story_id, job.character_id);
 
     const neurons = Number(result?.usage?.neurons || 0);
     if (neurons > 0) {
@@ -395,13 +427,26 @@ async function processNextExtraction(env) {
     await env.DB.prepare(
       "UPDATE memory_extraction_jobs SET status='completed',extracted_count=?,accepted_count=?,last_error=NULL,processed_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(extractedCount, acceptedCount, job.id).run();
-    return { status: "completed", extractedCount, acceptedCount, neurons };
+    return { status: "completed", extractedCount, acceptedCount, neurons, jobId: Number(job.id) };
   } catch (error) {
     await env.DB.prepare(
       "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,last_error=?,processed_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(String(error?.message || error).slice(0, 500), job.id).run();
-    return { status: "error", message: String(error?.message || error).slice(0, 180) };
+    return { status: "error", message: String(error?.message || error).slice(0, 180), jobId: Number(job.id) };
   }
+}
+
+async function drainExtractionQueue(env, maxJobs = 2) {
+  let completed = 0;
+  for (let index = 0; index < maxJobs; index++) {
+    const result = await processNextExtraction(env);
+    if (result.status === "completed") {
+      completed++;
+      continue;
+    }
+    return { status: result.status, completed, jobId: result.jobId || null };
+  }
+  return { status: "batch_limit", completed };
 }
 
 async function queueExtraction(env, session, sourceMessageId) {
@@ -466,7 +511,7 @@ async function commitMessage(env, x, ctx) {
   // Never wait for Workers AI during the Chub response lifecycle. Transcript writes
   // complete first; extraction runs in the background and can be retried independently.
   if (role === "assistant" && ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(processNextExtraction(env).catch(error => {
+    ctx.waitUntil(drainExtractionQueue(env, 2).catch(error => {
       console.error("RP Memory background extraction failed:", String(error?.message || error));
     }));
   }
