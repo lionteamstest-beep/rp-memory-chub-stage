@@ -390,34 +390,35 @@ async function processNextExtraction(env, conversationId = null) {
       const item = items[index], content = item.content, vector = vectors[index] || null;
       const sameLayer = knownMemories.filter(memory => memory.layer === item.layer);
       if (isNearDuplicate(content, vector, sameLayer, 0.94).duplicate) continue;
-      const inserted = await env.DB.prepare(
-        "INSERT OR IGNORE INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,?)"
-      ).bind(job.story_id, job.character_id, job.conversation_id, item.layer, content, item.importance, item.confidence, JSON.stringify([job.character_id]), item.evidenceMessageId, "pending").run();
-      if (Number(inserted.meta?.changes || 0) > 0) {
-        extractedCount++;
-        const candidate = await env.DB.prepare(
-          "SELECT id,status,accepted_memory_id FROM memory_candidates WHERE source_message_id=? AND layer=? AND content=? ORDER BY id DESC LIMIT 1"
-        ).bind(item.evidenceMessageId, item.layer, content).first();
-        if (candidate?.status === "pending" && item.confidence >= 0.92 && item.importance >= 3 && item.evidenceQuote.length >= 20) {
-          await env.DB.prepare(
-            "INSERT OR IGNORE INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(?,?,?,?,?,?,?,?)"
-          ).bind(job.story_id,job.character_id,item.layer,content,item.importance,item.confidence,JSON.stringify([job.character_id]),candidate.id).run();
-          const autoMemory = await env.DB.prepare("SELECT id FROM memories WHERE source_candidate_id=?").bind(candidate.id).first();
-          if (autoMemory?.id) {
-            await env.DB.prepare("UPDATE memory_candidates SET status='accepted',accepted_memory_id=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(autoMemory.id,candidate.id).run();
-            candidate.status = "accepted";
-            candidate.accepted_memory_id = autoMemory.id;
-          }
+      let candidate = await env.DB.prepare(
+        "SELECT id,status,accepted_memory_id FROM memory_candidates WHERE story_id=? AND character_id=? AND layer=? AND lower(trim(content))=lower(trim(?)) ORDER BY id DESC LIMIT 1"
+      ).bind(job.story_id,job.character_id,item.layer,content).first();
+      if (!candidate) {
+        const inserted = await env.DB.prepare(
+          "INSERT INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,'pending')"
+        ).bind(job.story_id,job.character_id,job.conversation_id,item.layer,content,item.importance,item.confidence,JSON.stringify([job.character_id]),item.evidenceMessageId).run();
+        if (Number(inserted.meta?.changes || 0) > 0) extractedCount++;
+        candidate = await env.DB.prepare("SELECT id,status,accepted_memory_id FROM memory_candidates WHERE id=?").bind(Number(inserted.meta?.last_row_id || 0)).first();
+      }
+      if (candidate?.status === "pending" && item.confidence >= 0.92 && item.importance >= 3 && item.evidenceQuote.length >= 20) {
+        await env.DB.prepare(
+          "INSERT OR IGNORE INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(?,?,?,?,?,?,?,?)"
+        ).bind(job.story_id,job.character_id,item.layer,content,item.importance,item.confidence,JSON.stringify([job.character_id]),candidate.id).run();
+        const autoMemory = await env.DB.prepare("SELECT id FROM memories WHERE source_candidate_id=?").bind(candidate.id).first();
+        if (autoMemory?.id) {
+          await env.DB.prepare("UPDATE memory_candidates SET status='accepted',accepted_memory_id=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(autoMemory.id,candidate.id).run();
+          candidate.status = "accepted";
+          candidate.accepted_memory_id = autoMemory.id;
         }
-        if (candidate?.status === "accepted" && candidate.accepted_memory_id) {
-          const memoryId = Number(candidate.accepted_memory_id);
-          acceptedCount++;
-          if (vector?.length) await env.DB.prepare(
-            "UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?"
-          ).bind(JSON.stringify(vector), "@cf/baai/bge-m3", memoryId).run();
-          await persistGraphFacts(env, { storyId: job.story_id, characterId: job.character_id }, memoryId, item.evidenceMessageId, item);
-          knownMemories.push({ id: memoryId, layer: item.layer, content, embedding_json: vector?.length ? JSON.stringify(vector) : null });
-        }
+      }
+      if (candidate?.status === "accepted" && candidate.accepted_memory_id) {
+        const memoryId = Number(candidate.accepted_memory_id);
+        acceptedCount++;
+        if (vector?.length) await env.DB.prepare(
+          "UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?"
+        ).bind(JSON.stringify(vector), "@cf/baai/bge-m3", memoryId).run();
+        await persistGraphFacts(env, { storyId: job.story_id, characterId: job.character_id }, memoryId, item.evidenceMessageId, item);
+        if (!knownMemories.some(memory => Number(memory.id) === memoryId)) knownMemories.push({ id: memoryId, layer: item.layer, content, embedding_json: vector?.length ? JSON.stringify(vector) : null });
       }
     }
     await embedUnembeddedMemories(env, job.story_id, job.character_id).catch(error =>
