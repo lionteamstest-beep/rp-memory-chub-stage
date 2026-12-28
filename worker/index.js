@@ -167,7 +167,7 @@ async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
   }
 }
 async function refreshActiveSummary(env, storyId, characterId) {
-  const rows=await env.DB.prepare("SELECT id,layer,content,importance,confidence,created_at FROM memories WHERE story_id=? AND character_id=? AND layer IN ('core','character','relationship','world_lore','semantic') ORDER BY importance DESC,confidence DESC,id DESC LIMIT 100").bind(storyId,characterId).all();
+  const rows=await env.DB.prepare("SELECT id,layer,content,importance,confidence,created_at FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%' AND layer IN ('core','character','relationship','world_lore','semantic') ORDER BY importance DESC,confidence DESC,id DESC LIMIT 100").bind(storyId,characterId).all();
   const memories=rows.results||[], summary=buildActiveSummary(memories,3200);
   await env.DB.prepare("INSERT INTO memory_summaries(story_id,character_id,summary,source_memory_count,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(story_id,character_id) DO UPDATE SET summary=excluded.summary,source_memory_count=excluded.source_memory_count,updated_at=CURRENT_TIMESTAMP").bind(storyId,characterId,summary,memories.length).run();
   return summary;
@@ -270,14 +270,14 @@ async function retrieveContext(env, x, ctx) {
   } finally {
     if (embeddingTimer) clearTimeout(embeddingTimer);
   }
-  const result = await env.DB.prepare("SELECT id,layer,content,importance,confidence,witness_ids_json,created_at,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY importance DESC,confidence DESC,id DESC LIMIT 500").bind(session.story_id, session.character_id).all();
+  const result = await env.DB.prepare("SELECT id,layer,content,importance,confidence,witness_ids_json,created_at,embedding_json FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY importance DESC,confidence DESC,id DESC LIMIT 500").bind(session.story_id, session.character_id).all();
   const relationStates = await env.DB.prepare("SELECT source_memory_id,SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END) AS superseded_count FROM memory_relations WHERE story_id=? AND character_id=? GROUP BY source_memory_id").bind(session.story_id,session.character_id).all();
   const fullySuperseded = new Set((relationStates.results||[]).filter(row=>Number(row.active_count||0)===0&&Number(row.superseded_count||0)>0).map(row=>Number(row.source_memory_id)));
   const visible = (result.results || []).filter(memory => { let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {} return (witnesses.includes("*") || witnesses.includes(pov)) && !fullySuperseded.has(Number(memory.id)); });
   const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
   const tokens = tokenize(query);
-  const graphRows = await env.DB.prepare("SELECT r.id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id WHERE r.story_id=? AND r.character_id=? AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 100").bind(session.story_id,session.character_id).all();
+  const graphRows = await env.DB.prepare("SELECT r.id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 100").bind(session.story_id,session.character_id).all();
   const relations = (graphRows.results||[]).filter(relation => { let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{} if(!(witnesses.includes("*")||witnesses.includes(pov))) return false; if(!tokens.length) return relation.status==='active'; const haystack=tokenize(relation.subject+' '+relation.predicate+' '+relation.object_value); return tokens.some(token=>haystack.includes(token)); }).slice(0,8).map(({witness_ids_json,...relation})=>relation);
   const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const [entityRows,conceptRows] = await Promise.all([
@@ -301,7 +301,7 @@ async function retrieveContext(env, x, ctx) {
     if(concepts.length>=10) break;
   }
   const [memoryCount,messageCount,summaryRow] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=?").bind(session.story_id,session.character_id).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%'").bind(session.story_id,session.character_id).first(),
     env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first(),
     env.DB.prepare("SELECT summary FROM memory_summaries WHERE story_id=? AND character_id=?").bind(session.story_id,session.character_id).first()
   ]);
@@ -311,9 +311,9 @@ async function retrieveContext(env, x, ctx) {
 async function reserveAiBudget(env) {
   const day = new Date().toISOString().slice(0, 10);
   const row = await env.DB.prepare(
-    "INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,1,160,0) " +
-    "ON CONFLICT(day) DO UPDATE SET requests=requests+1,reserved_neurons=reserved_neurons+160,updated_at=CURRENT_TIMESTAMP " +
-    "WHERE requests<30 AND reserved_neurons+160<=4800 RETURNING requests"
+    "INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,1,100,0) " +
+    "ON CONFLICT(day) DO UPDATE SET requests=requests+1,reserved_neurons=reserved_neurons+100,updated_at=CURRENT_TIMESTAMP " +
+    "WHERE requests<90 AND reserved_neurons+100<=9000 RETURNING requests"
   ).bind(day).first();
   return !!row;
 }
