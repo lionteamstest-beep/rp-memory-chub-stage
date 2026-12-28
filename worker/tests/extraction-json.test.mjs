@@ -27,7 +27,7 @@ test("extractor rejects truncated JSON instead of silently storing partial facts
 });
 
 test("queued extraction transcript is bounded to its source message", () => {
-  assert.match(EXTRACTION_TRANSCRIPT_SQL, /conversation_id=\\? AND id<=\\? ORDER BY id DESC LIMIT 8/);
+  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("conversation_id=? AND id<=? ORDER BY id DESC LIMIT 8"));
 });
 
 test("extraction transcript is restored to chronological order", () => {
@@ -35,5 +35,5 @@ test("extraction transcript is restored to chronological order", () => {
     { role: "assistant", content: "Mika confirms the fact." },
     { role: "user", content: "Mika keeps a blue notebook." }
   ]);
-  assert.equal(transcript, "PLAYER: Mika keeps a blue notebook.\\nCHARACTER: Mika confirms the fact.");
+  assert.equal(transcript, "PLAYER: Mika keeps a blue notebook.\nCHARACTER: Mika confirms the fact.");
 });
