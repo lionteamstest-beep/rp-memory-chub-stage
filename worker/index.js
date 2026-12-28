@@ -1,7 +1,7 @@
 "use strict";
 
 import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
-import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript } from "./extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
@@ -374,8 +374,7 @@ async function processNextExtraction(env, conversationId = null) {
         !Number.isFinite(item.importance) || item.importance < 2 || item.importance > 5 ||
         !Number.isFinite(item.confidence) || item.confidence < 0.8 || item.confidence > 1 ||
         item.evidenceQuote.length < 12 || !Number.isSafeInteger(item.evidenceMessageId)) return false;
-      const source = (rows.results || []).find(row => Number(row.id) === item.evidenceMessageId);
-      return !!source && String(source.content || "").includes(item.evidenceQuote);
+      return hasExactEvidence(item, rows.results || []);
     });
     let extractedCount = 0, acceptedCount = 0;
     const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => {
