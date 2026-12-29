@@ -515,7 +515,7 @@ async function processNextExtraction(env, conversationId = null) {
 
     const branchLineage = await messageLineageIds(env, job.source_message_id);
     const existingResult = await env.DB.prepare(
-      "SELECT m.id,m.layer,m.content,m.embedding_json,c.source_message_id FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id WHERE m.story_id=? AND m.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY m.id DESC LIMIT 1000"
+      "SELECT m.id,m.layer,m.content,m.importance,m.confidence,m.embedding_json,c.source_message_id FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id WHERE m.story_id=? AND m.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY m.id DESC LIMIT 1000"
     ).bind(job.story_id, job.character_id).all();
     const knownMemories = (existingResult.results || []).filter(memory =>
       memory.source_message_id == null || branchLineage.has(Number(memory.source_message_id))
