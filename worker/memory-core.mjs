@@ -74,6 +74,23 @@ export function canonicalEntityKey(value) {
   return normalizeText(value).replace(/\s+/g, " ").slice(0, 240);
 }
 
+export function graphRelationRelevant(query, relation, seedEntityIds = [], selectedMemoryIds = []) {
+  const tokens = tokenize(query);
+  if (!tokens.length) return relation?.status === "active";
+  const haystack = tokenize(
+    String(relation?.subject || "") + " " +
+    String(relation?.predicate || "") + " " +
+    String(relation?.object_value || "") + " " +
+    String(relation?.object_entity_name || "")
+  );
+  if (tokens.some(token => haystack.includes(token))) return true;
+  const seedEntities = seedEntityIds instanceof Set ? seedEntityIds : new Set(seedEntityIds || []);
+  const selectedMemories = selectedMemoryIds instanceof Set ? selectedMemoryIds : new Set(selectedMemoryIds || []);
+  return seedEntities.has(Number(relation?.subject_entity_id))
+    || seedEntities.has(Number(relation?.object_entity_id))
+    || selectedMemories.has(Number(relation?.source_memory_id));
+}
+
 export function validGraphRelation(relation) {
   return !!relation && typeof relation.subject === "string" && relation.subject.trim().length > 0
     && typeof relation.predicate === "string" && relation.predicate.trim().length > 0
