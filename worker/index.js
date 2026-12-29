@@ -344,7 +344,13 @@ async function retrieveContext(env, x, ctx) {
   const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
   const tokens = tokenize(query);
-  const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
+  const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
+  const selectedMemoryIdList = Array.from(selectedMemoryIds);
+  const seedEntityRows = selectedMemoryIdList.length
+    ? await env.DB.prepare("SELECT DISTINCT entity_id FROM memory_entity_links WHERE memory_id IN (" + selectedMemoryIdList.map(() => "?").join(",") + ")").bind(...selectedMemoryIdList).all()
+    : { results: [] };
+  const graphSeedEntityIds = new Set((seedEntityRows.results || []).map(row => Number(row.entity_id)));
+  const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.subject_entity_id,r.object_entity_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject,o.display_name AS object_entity_name FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id LEFT JOIN memory_entities o ON o.id=r.object_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
   const branchGraphRows = (graphRows.results||[]).filter(relation =>
     branchMemoryIds.has(Number(relation.source_memory_id)) &&
     visibleRelationRows.some(row => Number(row.id) === Number(relation.id))
@@ -362,12 +368,17 @@ async function retrieveContext(env, x, ctx) {
     let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{}
     if(!(witnesses.includes("*")||witnesses.includes(pov))) return false;
     if (!tokens.length) return relationStatus(relation) === "active";
-    const haystack=tokenize(relation.subject+" "+relation.predicate+" "+relation.object_value);
-    return tokens.some(token=>haystack.includes(token));
+    const haystack=tokenize(relation.subject+" "+relation.predicate+" "+relation.object_value+" "+(relation.object_entity_name||""));
+    const directMatch = tokens.some(token=>haystack.includes(token));
+    // One-hop graph expansion: when a memory is semantically/lexically retrieved,
+    // bring in relations attached to its entities even if the query uses a paraphrase.
+    const graphAdjacent = selectedMemoryIds.has(Number(relation.source_memory_id))
+      || graphSeedEntityIds.has(Number(relation.subject_entity_id))
+      || graphSeedEntityIds.has(Number(relation.object_entity_id));
+    return directMatch || graphAdjacent;
   }).slice(0,8).map(({witness_ids_json,source_memory_id,...relation})=>({
     ...relation, status: relationStatus(relation)
   }));
-  const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const [entityRows,conceptRows] = await Promise.all([
     env.DB.prepare("SELECT e.display_name,e.entity_type,l.role,l.confidence,l.memory_id,m.witness_ids_json FROM memory_entity_links l JOIN memory_entities e ON e.id=l.entity_id JOIN memories m ON m.id=l.memory_id WHERE m.story_id=? AND m.character_id=? ORDER BY l.confidence DESC LIMIT 200").bind(session.story_id,session.character_id).all(),
     env.DB.prepare("SELECT c.display_name,l.confidence,l.memory_id,m.witness_ids_json FROM memory_concept_links l JOIN memory_concepts c ON c.id=l.concept_id JOIN memories m ON m.id=l.memory_id WHERE m.story_id=? AND m.character_id=? ORDER BY l.confidence DESC LIMIT 200").bind(session.story_id,session.character_id).all()
