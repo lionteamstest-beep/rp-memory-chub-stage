@@ -524,20 +524,6 @@ async function processNextExtraction(env, conversationId = null) {
       response_format: { type: "json_object" }
     });
 
-    const readExtractorOutput = (response) => typeof response?.response === "string"
-      ? response.response
-      : response?.response && typeof response.response === "object"
-        ? JSON.stringify(response.response)
-        : typeof response?.choices?.[0]?.message?.content === "string"
-          ? response.choices[0].message.content
-          : "";
-    const runExtractor = (system, user, maxTokens) => env.AI.run(extractorModel, {
-      messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      max_tokens: maxTokens,
-      temperature: 0,
-      response_format: { type: "json_object" }
-    });
-
     const extractorStartedAt = Date.now();
     let result = await runExtractor(systemPrompt, transcriptPrompt, 1500);
     timings.extractorCalls++;
@@ -561,7 +547,7 @@ async function processNextExtraction(env, conversationId = null) {
         1100
       );
       timings.extractorCalls++;
-      output = readExtractorOutput(result);      output = readExtractorOutput(result);
+      output = readExtractorOutput(result);
       if (!output) throw new Error("AI extractor retry returned no JSON content");
       try {
         parsed = parseExtractorJson(output);
@@ -626,7 +612,7 @@ async function processNextExtraction(env, conversationId = null) {
       timings.checkerMs = Date.now() - checkerStartedAt;
       checkerNeurons = Number(checked?.usage?.neurons || 0);
     }
-    let extractedCount = 0, acceptedCount = 0;    let extractedCount = 0, acceptedCount = 0;
+    let extractedCount = 0, acceptedCount = 0;
     const embeddingStartedAt = Date.now();
     const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => {
       console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error));
