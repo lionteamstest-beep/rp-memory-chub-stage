@@ -699,7 +699,7 @@ async function commitMessage(env, x, ctx) {
       duplicate = true;
     }
     if (!saved) saved = await env.DB.prepare("SELECT id,session_id,role,content_hash,parent_message_id FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
-    if (saved?.id) await env.DB.prepare("UPDATE chub_sessions SET last_message_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    if (saved?.id && !duplicate) await env.DB.prepare("UPDATE chub_sessions SET last_message_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
       .bind(Number(saved.id),sessionId).run();
   }
   const messageId = Number(saved && saved.id || 0);
