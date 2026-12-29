@@ -45,3 +45,23 @@ CREATE TABLE IF NOT EXISTS memory_extraction_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_extraction_metrics_conversation
   ON memory_extraction_metrics(conversation_id, finished_at DESC);
+
+
+-- Explicit aliases allow pronoun/name variants to resolve to the same scoped entity
+-- without merging two distinct characters merely because their display names match.
+CREATE TABLE IF NOT EXISTS memory_entity_aliases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  story_id TEXT NOT NULL,
+  character_id TEXT NOT NULL,
+  entity_id INTEGER NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+  canonical_alias TEXT NOT NULL,
+  display_alias TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0.8,
+  source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(story_id, character_id, canonical_alias)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_entity_aliases_entity
+  ON memory_entity_aliases(entity_id);
+CREATE INDEX IF NOT EXISTS idx_memory_entity_aliases_scope
+  ON memory_entity_aliases(story_id, character_id, canonical_alias);
