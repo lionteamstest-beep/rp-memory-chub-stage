@@ -1,6 +1,6 @@
 "use strict";
 
-import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize, graphRelationRelevant } from "./memory-core.mjs";
+import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, graphRelationRelevant } from "./memory-core.mjs";
 import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence, normalizeEvidence } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
