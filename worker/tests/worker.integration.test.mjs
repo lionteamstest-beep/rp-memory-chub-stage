@@ -203,6 +203,15 @@ test("branch lineage isolates swipe memories and recovers the last head after re
   assert.ok(branchB.body.memories.some(memory=>memory.content.includes("river")));
   assert.equal(branchB.body.memories.some(memory=>memory.content.includes("west stair")),false);
 
+  // Replaying an already committed @latest message is idempotent and must not
+  // rewind the durable session head to that older message.
+  const replay=await call(env,"/api/chub/turn/commit",{
+    sessionId,externalMessageId:"branch-chat:user:root-u",role:"user",
+    content:"Mira enters the observatory.",parentExternalMessageId:"@latest"
+  },token);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.duplicate,true);
+
   // A fresh Stage with no local message-state head asks for @latest; the durable
   // session pointer restores the most recently committed branch, not an empty chat.
   const recovered=await call(env,"/api/chub/turn/context",{sessionId,query:"silver key",limit:12},token);
@@ -215,6 +224,46 @@ test("branch lineage isolates swipe memories and recovers the last head after re
   // Same display name is irrelevant: unique speaker IDs are archived independently.
   const speakers=sqlite.prepare("SELECT DISTINCT speaker_id FROM messages WHERE role='assistant' AND speaker_id LIKE 'bot-same-name-%' ORDER BY speaker_id").all();
   assert.deepEqual(speakers.map(row=>row.speaker_id),["bot-same-name-A","bot-same-name-B"]);
+  sqlite.close();
+});
+
+test("independent fact checker rejects unsupported claims without losing transcript",async()=>{
+  const sqlite=createDatabase();
+  const env={DB:new D1Database(sqlite),AI:{async run(model,input){
+    if(model==="@cf/baai/bge-m3"){
+      const texts=Array.isArray(input.text)?input.text:[input.text];
+      return {shape:[texts.length,4],data:texts.map(embeddingFor)};
+    }
+    if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct"){
+      const user=String(input.messages?.[1]?.content||"");
+      const raw=user.split("CLAIMS TO CHECK:\\n")[1]||"[]";
+      const claims=JSON.parse(raw);
+      return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:false,reason:"quote does not prove ownership"}))}),usage:{neurons:1}};
+    }
+    return {response:JSON.stringify({memories:[{
+      layer:"character",content:"Mira owns a red compass.",importance:4,confidence:0.99,
+      evidenceQuote:"Mira carries a red compass.",evidenceMessageId:1
+    }]}),usage:{neurons:2}};
+  }}};
+  const token="h".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{
+    externalSessionId:"checker-chat",clientToken:token,storyId:"checker-story",characterId:"checker-character",
+    title:"Checker test",story:{title:"Checker test"},character:{name:"Mira"}
+  });
+  const sessionId=opened.body.id,background=[];
+  await call(env,"/api/chub/turn/commit",{
+    sessionId,externalMessageId:"checker-chat:user:1",role:"user",content:"Mira carries a red compass."
+  },token);
+  const committed=await call(env,"/api/chub/turn/commit",{
+    sessionId,externalMessageId:"checker-chat:assistant:1",role:"assistant",content:"Mira shows the compass."
+  },token,{waitUntil(promise){background.push(promise);}});
+  assert.equal(committed.status,200);
+  await Promise.all(background);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").get(sessionId).n,2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE story_id='checker-story'").get().n,0);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id='checker-story'").get().n,0);
+  const job=sqlite.prepare("SELECT status FROM memory_extraction_jobs WHERE conversation_id=(SELECT conversation_id FROM chub_sessions WHERE id=?)").get(sessionId);
+  assert.equal(job.status,"completed","a rejected claim is a successful verification outcome, not a failed extraction");
   sqlite.close();
 });
 
