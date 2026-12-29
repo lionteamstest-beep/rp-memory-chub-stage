@@ -26,17 +26,17 @@ The bridge applies per-session request limits and a bootstrap limit for new sess
 - The bridge queues an extraction job for each assistant turn and analyzes only the active message-parent lineage, excluding sibling swipe branches. An independent second model (`@cf/mistralai/mistral-small-3.1-24b-instruct`) verifies every candidate against its exact source quote before acceptance.
 - Extraction is constrained to explicit, durable, story-relevant facts. It excludes filler, transient narration, speculation and out-of-character personal details.
 - Accepted memories are stored in the seven RP Memory layers: core, character, relationship, story, semantic, episodic and world lore.
-- The bridge reserves at most 4,800 Workers AI neurons per UTC day for this project (30 requests × 160 reserved neurons); jobs remain queued when the daily budget is reached. Workers AI currently includes 10,000 neurons/day at no charge; this project deliberately caps its own reservation below that limit.
+- The bridge reserves up to 7,500 Workers AI neurons/day for extraction and verification (25 attempts × 300 reserved neurons), plus up to 2,000 estimated neurons/day for embeddings. This keeps the planned reservation below the published 10,000-neuron free allowance, but actual model usage and Cloudflare limits can still cause jobs to wait.
 - Raw transcript archival continues even if AI extraction is unavailable or the daily AI allowance is exhausted.
 - The Stage displays archived-message and remote-memory counts separately from its local state memories.
 
 ## Isolation
 
-- Canonical local state is stored in Chub `messageState`, scoped to each chat/branch.
+- Story state and branch heads are stored in Chub `messageState`; remote session credentials are mirrored in `initState` and chat-wide `chatState` so a page reload or swipe does not silently create an empty session.
 - Every new chat receives independent cryptographically random story and character namespace IDs; existing IDs are preserved so older sessions are not orphaned.
-- The bridge verifies that every archived message ID belongs to its authenticated chat session. A client cannot submit another chat's transcript under its own session.
+- Message IDs are qualified by stable Chub speaker IDs, content and parent IDs—not display names. Same-name bots cannot collide. The bridge verifies every archived message belongs to its authenticated chat session.
 - Extracted facts are server-scoped to the authenticated character's POV; clients cannot inject wildcard or other-character witness IDs.
-- Chat responses do not wait for Workers AI extraction. Transcript writes complete first, while extraction runs in the Worker background and failed/stale jobs remain retryable.
+- Chat responses do not wait for Workers AI extraction. Transcript writes complete first, while extraction runs in the Worker background and failed/stale jobs remain retryable. Swipe/jump retrieval and extraction follow the selected parent chain, so sibling branches cannot leak their events into each other.
 
 ## Bridge deployment
 
@@ -45,7 +45,7 @@ The deployed Worker source is maintained in `worker/index.js`. It requires:
 - Workers AI binding `AI`
 - secret binding `RP_CHUB_API_TOKEN`
 
-The D1 schema includes `memory_extraction_jobs` and `ai_usage_daily`; the automatic acceptance trigger stores high-confidence, durable candidate facts in `memories`.
+The D1 schema includes `memory_extraction_jobs`, `ai_usage_daily` and additive migrations `0003_semantic_graph_memory.sql` and `0004_branch_aware_transcript.sql`. Apply both migrations before deploying this Worker revision; they preserve existing transcript and memory rows.
 
 ## Validation
 
