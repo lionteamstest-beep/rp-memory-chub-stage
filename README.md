@@ -23,7 +23,7 @@ The bridge applies per-session request limits and a bootstrap limit for new sess
 ## Persistence and extraction
 
 - Every non-empty user and assistant message is archived verbatim to the remote D1 transcript independently of model-generated tags or memory instructions.
-- The bridge queues an extraction job for each assistant turn and analyzes the recent transcript using Cloudflare Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`).
+- The bridge queues an extraction job for each assistant turn and analyzes only the active message-parent lineage, excluding sibling swipe branches. An independent second model (`@cf/mistralai/mistral-small-3.1-24b-instruct`) verifies every candidate against its exact source quote before acceptance.
 - Extraction is constrained to explicit, durable, story-relevant facts. It excludes filler, transient narration, speculation and out-of-character personal details.
 - Accepted memories are stored in the seven RP Memory layers: core, character, relationship, story, semantic, episodic and world lore.
 - The bridge reserves at most 4,800 Workers AI neurons per UTC day for this project (30 requests × 160 reserved neurons); jobs remain queued when the daily budget is reached. Workers AI currently includes 10,000 neurons/day at no charge; this project deliberately caps its own reservation below that limit.
