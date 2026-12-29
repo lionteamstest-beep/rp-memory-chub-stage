@@ -492,7 +492,11 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
           sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12,
           povCharacterId: characterId, branchHeadExternalMessageId: priorBranchHead
         });
-        if (context.branchHeadExternalMessageId) this.state.branchHeadExternalMessageId = String(context.branchHeadExternalMessageId);
+        // A queued local turn may be newer than the server's last committed
+        // head. Never replace that in-flight branch pointer during reconnect.
+        if (context.branchHeadExternalMessageId && !(this.state.archiveQueue || []).length) {
+          this.state.branchHeadExternalMessageId = String(context.branchHeadExternalMessageId);
+        }
         const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
         if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
