@@ -113,7 +113,7 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   await commit("user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.");
   await commit("assistant","1","The compass is now part of the established story.");
 
-  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidate_evidence").get().n >= 1,"candidate keeps exact source evidence");
+  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidate_evidence").get().n >= 1,"candidate keeps exact source evidence; jobs="+JSON.stringify(sqlite.prepare("SELECT status,last_error FROM memory_extraction_jobs").all())+" metrics="+JSON.stringify(sqlite.prepare("SELECT outcome,error FROM memory_extraction_metrics").all()));
   assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_evidence").get().n >= 1,"accepted memory keeps exact source evidence");
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_entity_aliases WHERE canonical_alias='m vale'").get().n,1,"explicit aliases are stored against their canonical entity");
   const aliasRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"M. Vale",limit:12},tokenA);
@@ -281,7 +281,7 @@ test("independent fact checker rejects unsupported claims without losing transcr
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE story_id='checker-story'").get().n,0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id='checker-story'").get().n,0);
   const job=sqlite.prepare("SELECT status FROM memory_extraction_jobs WHERE conversation_id=(SELECT conversation_id FROM chub_sessions WHERE id=?)").get(sessionId);
-  assert.equal(job.status,"completed","a rejected claim is a successful verification outcome, not a failed extraction");
+  assert.equal(job.status,"completed","a rejected claim is a successful verification outcome, not a failed extraction; job="+JSON.stringify(job)+" metrics="+JSON.stringify(sqlite.prepare("SELECT outcome,error FROM memory_extraction_metrics").all()));
   sqlite.close();
 });
 
