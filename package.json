@@ -1,7 +1,7 @@
 {
   "name": "@chub-ai/stage-template",
   "private": false,
-  "version": "0.1.0-exp.20261229.8",
+  "version": "0.1.0-exp.20261229.11",
   "type": "module",
   "files": [
     "dist"
