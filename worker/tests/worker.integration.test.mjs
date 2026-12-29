@@ -80,7 +80,7 @@ function makeAI() {
       layer:"story",content:"Mira's obsidian compass points toward the drowned archive.",
       importance:5,confidence:0.99,
       evidenceQuote:"Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.",evidenceMessageId:1,
-      entities:[{name:"Mira",type:"character",role:"subject"},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
+      entities:[{name:"Mira",type:"character",role:"subject",aliases:["M. Vale"]},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
       concepts:["navigation artifact","hidden archive"],
       relations:[
         {subject:"Mira",predicate:"owns",object:"obsidian compass",valid_from:"Year 1",supersedes_previous:false,confidence:0.99},
@@ -115,6 +115,9 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
 
   assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidate_evidence").get().n >= 1,"candidate keeps exact source evidence");
   assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_evidence").get().n >= 1,"accepted memory keeps exact source evidence");
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_entity_aliases WHERE canonical_alias='m vale'").get().n,1,"explicit aliases are stored against their canonical entity");
+  const aliasRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"M. Vale",limit:12},tokenA);
+  assert.ok(aliasRecall.body.relations.some(relation=>relation.subject==="Mira"),"an explicit alias resolves to the same graph entity");
   const firstMetric=sqlite.prepare("SELECT outcome,extractor_calls,total_ms,transcript_messages FROM memory_extraction_metrics ORDER BY job_id LIMIT 1").get();
   assert.equal(firstMetric.outcome,"completed");
   assert.ok(firstMetric.extractor_calls>=1);
