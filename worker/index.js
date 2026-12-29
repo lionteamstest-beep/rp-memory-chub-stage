@@ -132,6 +132,8 @@ async function embedNextUnembeddedMemories(env, limit = 8) {
 }
 async function entityId(env, storyId, characterId, name, type) {
   const display = clean(name, 240), canonical = canonicalEntityKey(display); if (!canonical) return null;
+  const existingEntity = await env.DB.prepare("SELECT id FROM memory_entities WHERE story_id=? AND character_id=? AND canonical_name=?").bind(storyId,characterId,canonical).first();
+  if (existingEntity?.id) return Number(existingEntity.id);
   const alias = await env.DB.prepare("SELECT entity_id FROM memory_entity_aliases WHERE story_id=? AND character_id=? AND canonical_alias=?").bind(storyId,characterId,canonical).first();
   if (alias?.entity_id) return Number(alias.entity_id);
   await env.DB.prepare("INSERT OR IGNORE INTO memory_entities(story_id,character_id,canonical_name,display_name,entity_type) VALUES(?,?,?,?,?)").bind(storyId, characterId, canonical, display, clean(type,60) || "unknown").run();
@@ -175,6 +177,8 @@ async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
     for (const aliasName of (Array.isArray(entity.aliases) ? entity.aliases.slice(0, 8) : [])) {
       const aliasDisplay = clean(aliasName, 180), aliasCanonical = canonicalEntityKey(aliasDisplay);
       if (!aliasCanonical || aliasCanonical === canonicalEntityKey(entity.name)) continue;
+      const canonicalCollision = await env.DB.prepare("SELECT id FROM memory_entities WHERE story_id=? AND character_id=? AND canonical_name=?").bind(scope.storyId,scope.characterId,aliasCanonical).first();
+      if (canonicalCollision?.id && Number(canonicalCollision.id) !== Number(id)) continue;
       await env.DB.prepare("INSERT OR IGNORE INTO memory_entity_aliases(story_id,character_id,entity_id,canonical_alias,display_alias,confidence,source_message_id) VALUES(?,?,?,?,?,?,?)")
         .bind(scope.storyId,scope.characterId,id,aliasCanonical,aliasDisplay,clamp(entity.confidence,0,1,0.85),sourceMessageId).run();
     }
@@ -615,7 +619,7 @@ async function processNextExtraction(env, conversationId = null) {
           { role: "system", content:
             "You are an independent, strict fact checker for persistent roleplay memory. " +
             "For each indexed claim, inspect ALL cited evidence entries together. Return ok=true only if every quote is exact in its stated message and the combined quotes directly entail the entire claim. " +
-            "A claim may combine facts across messages, but do not fill gaps with assumptions. Also verify every supplied entity, concept and subject-predicate-object relation against the cited evidence; if any graph item is unsupported, reject the whole indexed item. Reject ambiguous pronouns, unsupported identity resolution, a player's leading question as confirmation, jokes, hypotheticals, lies, motives, feelings, dates or causal links not established by the evidence. " +
+            "A claim may combine facts across messages, but do not fill gaps with assumptions. Also verify every supplied entity (including aliases), concept and subject-predicate-object relation against the cited evidence; if any graph item is unsupported, reject the whole indexed item. Reject ambiguous pronouns, unsupported identity resolution, a player's leading question as confirmation, jokes, hypotheticals, lies, motives, feelings, dates or causal links not established by the evidence. " +
             "Check speaker attribution and temporal consistency. If any material part is unsupported, return ok=false. " +
             "Return JSON only with this schema: " + JSON.stringify({verdicts:[{index:0,ok:true,reason:""}]}) + "."
           },
