@@ -269,6 +269,41 @@ test("independent fact checker rejects unsupported claims without losing transcr
   sqlite.close();
 });
 
+test("legacy parentless sessions retain prior memory recall after branch-aware migration",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="9".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{
+    externalSessionId:"legacy-chat",clientToken:token,storyId:"legacy-story",characterId:"legacy-character",
+    title:"Legacy transcript",story:{title:"Legacy transcript"},character:{name:"Mira"}
+  });
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  const first=await call(env,"/api/chub/turn/commit",{
+    sessionId,externalMessageId:"legacy-chat:user:old-1",role:"user",content:"The ancient map is kept in the north tower."
+  },token);
+  const second=await call(env,"/api/chub/turn/commit",{
+    sessionId,externalMessageId:"legacy-chat:assistant:old-2",role:"assistant",content:"Mira confirms the map's location."
+  },token);
+  assert.equal(first.status,200);
+  assert.equal(second.status,200);
+  const conversationId=sqlite.prepare("SELECT conversation_id FROM chub_sessions WHERE id=?").get(sessionId).conversation_id;
+  const source=sqlite.prepare("SELECT id FROM messages WHERE external_message_id=?").get("legacy-chat:user:old-1").id;
+  // Simulate pre-0004 rows: no parent links or stable speaker IDs.
+  sqlite.prepare("UPDATE messages SET parent_message_id=NULL,speaker_id=NULL WHERE session_id=?").run(sessionId);
+  const candidate=sqlite.prepare("INSERT INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,'accepted')").run(
+    "legacy-story","legacy-character",conversationId,"story","The ancient map is kept in the north tower.",5,0.99,JSON.stringify(["legacy-character"]),source
+  );
+  sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(?,?,?,?,?,?,?,?)").run(
+    "legacy-story","legacy-character","story","The ancient map is kept in the north tower.",5,0.99,JSON.stringify(["legacy-character"]),Number(candidate.lastInsertRowid)
+  );
+  const context=await call(env,"/api/chub/turn/context",{
+    sessionId,query:"Where is the ancient map?",limit:12,branchHeadExternalMessageId:"legacy-chat:assistant:old-2"
+  },token);
+  assert.equal(context.status,200);
+  assert.ok(context.body.memories.some(memory=>memory.content.includes("north tower")));
+  sqlite.close();
+});
+
 test("context retrieval never waits for a slow background extraction",async()=>{
   const sqlite=createDatabase();
   let finishExtractor;
