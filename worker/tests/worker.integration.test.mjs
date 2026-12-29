@@ -113,6 +113,14 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   await commit("user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.");
   await commit("assistant","1","The compass is now part of the established story.");
 
+  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidate_evidence").get().n >= 1,"candidate keeps exact source evidence");
+  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_evidence").get().n >= 1,"accepted memory keeps exact source evidence");
+  const firstMetric=sqlite.prepare("SELECT outcome,extractor_calls,total_ms,transcript_messages FROM memory_extraction_metrics ORDER BY job_id LIMIT 1").get();
+  assert.equal(firstMetric.outcome,"completed");
+  assert.ok(firstMetric.extractor_calls>=1);
+  assert.ok(firstMetric.total_ms>=0);
+  assert.ok(firstMetric.transcript_messages>=1);
+
   const multilingual=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"کدام ابزار مسیر آرشیو غرق‌شده را نشان می‌دهد؟",limit:12},tokenA);
   assert.equal(multilingual.status,200);
   assert.equal(multilingual.body.retrievalMode,"hybrid-vector+lexical+graph");
@@ -120,6 +128,8 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(multilingual.body.activeSummary.includes("obsidian compass"),false,"episodic story facts stay in archival memory, not the active profile");
   assert.ok(multilingual.body.entities.some(entity=>entity.name==="obsidian compass"));
   assert.ok(multilingual.body.concepts.some(concept=>concept.name==="navigation artifact"));
+  const graphExpanded=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What instrument guides Mira toward that place?",limit:12},tokenA);
+  assert.ok(graphExpanded.body.relations.some(relation=>relation.object_value==="drowned archive"),"graph relations attached to semantically retrieved memories expand one hop");
 
   // A legacy test fixture accidentally landed in this exact production scope.
   // Keep it stored for audit, but it must never be visible as story canon.
