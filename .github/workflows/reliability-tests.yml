@@ -1,0 +1,31 @@
+name: RP Memory reliability tests
+
+on:
+  push:
+    branches:
+      - feature/rp-memory-cloud-reliability-2026-12-29
+    paths:
+      - 'src/**'
+      - 'worker/**'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/workflows/reliability-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+      - name: TypeScript and Stage build
+        run: yarn build
+      - name: Worker unit and integration tests
+        run: node --test worker/tests/*.test.mjs
