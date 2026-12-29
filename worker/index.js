@@ -5,7 +5,7 @@ import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSC
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261229.11";
+const WORKER_VERSION = "0.1.0-exp.20261229.12";
 const CHECKER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
 function response(data, status, origin) {
@@ -146,7 +146,20 @@ async function messageLineageIds(env, headMessageId) {
     " JOIN lineage ON parent.id=lineage.parent_message_id WHERE lineage.depth<5000" +
     ") SELECT id FROM lineage"
   ).bind(id).all();
-  return new Set((rows.results || []).map(row => Number(row.id)));
+  const ids = new Set((rows.results || []).map(row => Number(row.id)));
+  // Pre-branch-aware sessions have no parent/speaker metadata. Preserve their
+  // historical recall by treating the legacy prefix as one transcript. Once
+  // a message has branch metadata, only its explicit parent chain is followed.
+  const head = await env.DB.prepare(
+    "SELECT session_id,parent_message_id,speaker_id FROM messages WHERE id=?"
+  ).bind(id).first();
+  if (head && head.parent_message_id == null && !head.speaker_id) {
+    const legacy = await env.DB.prepare(
+      "SELECT id FROM messages WHERE session_id=? AND id<=? ORDER BY id DESC LIMIT 5000"
+    ).bind(head.session_id,id).all();
+    for (const row of legacy.results || []) ids.add(Number(row.id));
+  }
+  return ids;
 }
 
 async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
