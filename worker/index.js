@@ -498,8 +498,8 @@ async function processNextExtraction(env, conversationId = null) {
     const knownMemories = (existingResult.results || []).filter(memory =>
       memory.source_message_id == null || branchLineage.has(Number(memory.source_message_id))
     );
-    const existingMemoryContext = knownMemories.slice(0, 18)
-      .map(memory => "[" + memory.layer + "; importance " + memory.importance + "; confidence " + memory.confidence + "] " + String(memory.content || "").slice(0, 360))
+    const existingMemoryContext = knownMemories.slice(0, 10)
+      .map(memory => "[" + memory.layer + "; importance " + memory.importance + "; confidence " + memory.confidence + "] " + String(memory.content || "").slice(0, 240))
       .join("\n");
 
     const systemPrompt =
@@ -533,7 +533,7 @@ async function processNextExtraction(env, conversationId = null) {
     });
 
     const extractorStartedAt = Date.now();
-    let result = await runExtractor(systemPrompt, transcriptPrompt, 1500);
+    let result = await runExtractor(systemPrompt, transcriptPrompt, 1250);
     timings.extractorCalls++;
     let output = readExtractorOutput(result);
     if (!output) throw new Error("AI extractor returned no JSON content");
@@ -552,7 +552,7 @@ async function processNextExtraction(env, conversationId = null) {
       result = await runExtractor(
         "Return syntactically valid compact JSON only. Preserve all required fields, keep quotes exact and strings short. Never truncate JSON.",
         retryPrompt,
-        1100
+        900
       );
       timings.extractorCalls++;
       output = readExtractorOutput(result);
@@ -592,7 +592,7 @@ async function processNextExtraction(env, conversationId = null) {
     let checkerNeurons = 0;
     if (items.length) {
       const claims = items.map((item, index) => ({
-        index, claim: item.content, evidence: item.evidence
+        index, claim: item.content, evidence: item.evidence, entities: item.entities, concepts: item.concepts, relations: item.relations
       }));
       const checkerStartedAt = Date.now();
       const checked = await env.AI.run(CHECKER_MODEL, {
@@ -600,7 +600,7 @@ async function processNextExtraction(env, conversationId = null) {
           { role: "system", content:
             "You are an independent, strict fact checker for persistent roleplay memory. " +
             "For each indexed claim, inspect ALL cited evidence entries together. Return ok=true only if every quote is exact in its stated message and the combined quotes directly entail the entire claim. " +
-            "A claim may combine facts across messages, but do not fill gaps with assumptions. Reject ambiguous pronouns, unsupported identity resolution, a player's leading question as confirmation, jokes, hypotheticals, lies, motives, feelings, dates or causal links not established by the evidence. " +
+            "A claim may combine facts across messages, but do not fill gaps with assumptions. Also verify every supplied entity, concept and subject-predicate-object relation against the cited evidence; if any graph item is unsupported, reject the whole indexed item. Reject ambiguous pronouns, unsupported identity resolution, a player's leading question as confirmation, jokes, hypotheticals, lies, motives, feelings, dates or causal links not established by the evidence. " +
             "Check speaker attribution and temporal consistency. If any material part is unsupported, return ok=false. " +
             "Return JSON only with this schema: " + JSON.stringify({verdicts:[{index:0,ok:true,reason:""}]}) + "."
           },
