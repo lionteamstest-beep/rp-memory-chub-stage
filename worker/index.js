@@ -1,6 +1,6 @@
 "use strict";
 
-import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
+import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize, graphRelationRelevant } from "./memory-core.mjs";
 import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence, normalizeEvidence } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
@@ -343,7 +343,6 @@ async function retrieveContext(env, x, ctx) {
   });
   const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
-  const tokens = tokenize(query);
   const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const selectedMemoryIdList = Array.from(selectedMemoryIds);
   const seedEntityRows = selectedMemoryIdList.length
@@ -367,15 +366,7 @@ async function retrieveContext(env, x, ctx) {
   const relations = branchGraphRows.filter(relation => {
     let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{}
     if(!(witnesses.includes("*")||witnesses.includes(pov))) return false;
-    if (!tokens.length) return relationStatus(relation) === "active";
-    const haystack=tokenize(relation.subject+" "+relation.predicate+" "+relation.object_value+" "+(relation.object_entity_name||""));
-    const directMatch = tokens.some(token=>haystack.includes(token));
-    // One-hop graph expansion: when a memory is semantically/lexically retrieved,
-    // bring in relations attached to its entities even if the query uses a paraphrase.
-    const graphAdjacent = selectedMemoryIds.has(Number(relation.source_memory_id))
-      || graphSeedEntityIds.has(Number(relation.subject_entity_id))
-      || graphSeedEntityIds.has(Number(relation.object_entity_id));
-    return directMatch || graphAdjacent;
+    return graphRelationRelevant(query, { ...relation, status: relationStatus(relation) }, graphSeedEntityIds, selectedMemoryIds);
   }).slice(0,8).map(({witness_ids_json,source_memory_id,...relation})=>({
     ...relation, status: relationStatus(relation)
   }));
@@ -400,11 +391,28 @@ async function retrieveContext(env, x, ctx) {
     if(concepts.length>=10) break;
   }
   const messageCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first();
+  const metricRows = await env.DB.prepare(
+    "SELECT queue_wait_ms,total_ms,transcript_ms,extractor_ms,checker_ms,embedding_ms,persistence_ms,outcome FROM memory_extraction_metrics WHERE conversation_id=? ORDER BY finished_at DESC LIMIT 50"
+  ).bind(session.conversation_id).all();
+  const metricItems = metricRows.results || [];
+  const mean = key => metricItems.length ? Math.round(metricItems.reduce((sum,row)=>sum+Number(row[key]||0),0)/metricItems.length) : 0;
+  const extractionMetrics = {
+    sampleCount: metricItems.length,
+    avgQueueWaitMs: mean("queue_wait_ms"),
+    avgTotalMs: mean("total_ms"),
+    avgTranscriptMs: mean("transcript_ms"),
+    avgExtractorMs: mean("extractor_ms"),
+    avgCheckerMs: mean("checker_ms"),
+    avgEmbeddingMs: mean("embedding_ms"),
+    avgPersistenceMs: mean("persistence_ms"),
+    completed: metricItems.filter(row=>row.outcome==="completed").length,
+    errors: metricItems.filter(row=>row.outcome==="error").length
+  };
   // Rebuild the injected profile from the filtered live rows instead of trusting
   // a possibly stale cached summary that may predate test-fixture quarantine.
   const profileLayers = new Set(["core","character","relationship","world_lore","semantic"]);
   const activeSummary = buildActiveSummary(visible.filter(memory => profileLayers.has(memory.layer)), 3200);
-  return { sessionId,storyId:session.story_id,characterId:session.character_id,branchHeadExternalMessageId:headRow?.external_message_id||null,memories,relations,entities,concepts,activeSummary,retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:visible.length,archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness };
+  return { sessionId,storyId:session.story_id,characterId:session.character_id,branchHeadExternalMessageId:headRow?.external_message_id||null,memories,relations,entities,concepts,activeSummary,retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:visible.length,archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness,extractionMetrics };
 }
 
 async function reserveAiBudget(env) {
@@ -639,9 +647,11 @@ async function processNextExtraction(env, conversationId = null) {
         if (Number(inserted.meta?.changes || 0) > 0) extractedCount++;
         candidate = await env.DB.prepare("SELECT id,status,accepted_memory_id FROM memory_candidates WHERE id=?").bind(Number(inserted.meta?.last_row_id || 0)).first();
       }
-      for (const evidence of item.evidence) {
-        await env.DB.prepare("INSERT OR IGNORE INTO memory_candidate_evidence(candidate_id,message_id,quote,evidence_role) VALUES(?,?,?,?)")
-          .bind(Number(candidate?.id || 0), evidence.messageId, evidence.quote, evidence.role).run();
+      if (candidate?.id) {
+        for (const evidence of item.evidence) {
+          await env.DB.prepare("INSERT OR IGNORE INTO memory_candidate_evidence(candidate_id,message_id,quote,evidence_role) VALUES(?,?,?,?)")
+            .bind(Number(candidate.id), evidence.messageId, evidence.quote, evidence.role).run();
+        }
       }
       if (candidate?.status === "pending" && item.confidence >= 0.92 && item.importance >= 3 && item.evidenceQuote.length >= 20) {
         await env.DB.prepare(
