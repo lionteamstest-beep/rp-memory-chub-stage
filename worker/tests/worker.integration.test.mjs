@@ -50,6 +50,8 @@ function createDatabase() {
   db.exec(migration);
   const branchMigration=readFileSync(new URL("../migrations/0004_branch_aware_transcript.sql",import.meta.url),"utf8");
   db.exec(branchMigration);
+  const evidenceMetricsMigration=readFileSync(new URL("../migrations/0005_evidence_and_extraction_metrics.sql",import.meta.url),"utf8");
+  db.exec(evidenceMetricsMigration);
   return db;
 }
 
