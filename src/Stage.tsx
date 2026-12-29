@@ -643,7 +643,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       <div style={{marginTop:11}}>
         <div style={{fontWeight:650,marginBottom:3}}>Memory extraction</div>
         <div style={{...muted,fontSize:12}}>{this.state.remoteExtractionStatus || "Waiting for archived turns"}</div>
-        {this.state.remoteExtractionMetrics?.sampleCount > 0 && <div style={{...muted,fontSize:11,marginTop:5}}>
+        {(this.state.remoteExtractionMetrics?.sampleCount ?? 0) > 0 && <div style={{...muted,fontSize:11,marginTop:5}}>
           Recent average ({this.state.remoteExtractionMetrics!.sampleCount} jobs): total {(this.state.remoteExtractionMetrics!.avgTotalMs / 1000).toFixed(1)}s · queue {(this.state.remoteExtractionMetrics!.avgQueueWaitMs / 1000).toFixed(1)}s · extractor {(this.state.remoteExtractionMetrics!.avgExtractorMs / 1000).toFixed(1)}s · checker {(this.state.remoteExtractionMetrics!.avgCheckerMs / 1000).toFixed(1)}s
         </div>}
       </div>
