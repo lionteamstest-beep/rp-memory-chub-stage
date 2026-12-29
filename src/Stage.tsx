@@ -24,11 +24,13 @@ type RPState = {
   remoteCharacterId?: string;
   remoteStatus?: string;
   queuedRemoteObservations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>;
-  archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
+  archiveQueue?: Array<{ externalMessageId: string; role: "user" | "assistant"; content: string; parentExternalMessageId?: string; speakerId?: string; observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}> }>;
   remoteArchivedMessages?: number;
   remoteMemoryCount?: number;
   remoteExtractionStatus?: string;
   remoteWorkerVersion?: string;
+  // Message State is branch-specific in Chub; this head is restored on swipe/jump.
+  branchHeadExternalMessageId?: string;
 };
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
@@ -304,9 +306,15 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   private targetCharacter(message: Message): string {
-    if (message.promptForId && this.characters[message.promptForId]) return message.promptForId;
-    const bot = Object.entries(this.characters).find(([, character]: [string, any]) => character?.is_bot || character?.isBot);
-    return bot?.[0] || Object.keys(this.characters)[0] || "default-character";
+    // Chub IDs, not display names, define identity. Two cards may share a name.
+    const promptId = String(message.promptForId || "").trim();
+    if (promptId) return promptId;
+    const anonymizedId = String(message.anonymizedId || "").trim();
+    if (anonymizedId && this.characters[anonymizedId]) return anonymizedId;
+    const bots = Object.entries(this.characters).filter(([, character]: [string, any]) => character?.is_bot || character?.isBot);
+    if (bots.length === 1) return bots[0][0];
+    // Never guess between multiple same-name bots; use a neutral chat-scoped key.
+    return "default-character";
   }
 
   private remoteBaseUrl(): string {
@@ -315,20 +323,32 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   private remoteEnabled(): boolean { return true; }
 
-  private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>): void {
+  private queueArchiveMessage(role: "user" | "assistant", message: Message, observations?: Array<{layer: Layer; content: string; importance: number; confidence: number}>, parentExternalMessageId?: string | null): string {
     this.ensureChatIdentity();
     const content = String(message.content || "");
-    if (!content.trim()) return;
+    if (!content.trim()) return "";
     if (!this.state.archiveQueue) this.state.archiveQueue = [];
+    const speakerId = role === "assistant"
+      ? String(message.promptForId || message.anonymizedId || "unknown-speaker").trim().slice(0, 240)
+      : "player";
     const suppliedId = String(message.anonymizedId || "").trim();
-    const identity = suppliedId ? suppliedId + ":content:" + stableHash(content) : Date.now() + ":" + stableHash(content);
+    const parent = parentExternalMessageId || "@latest";
+    // Qualify by stable Chub speaker ID, content and parent. Display names never
+    // participate, so two different bots with the same name cannot collide.
+    const identity = "speaker:" + stableHash(speakerId) + ":" +
+      (suppliedId ? suppliedId : "no-message-id") + ":content:" + stableHash(content) +
+      ":parent:" + stableHash(parent);
     const externalMessageId = this.state.bridgeSessionId + ":" + role + ":" + identity;
     const existing = this.state.archiveQueue.find(item => item.externalMessageId === externalMessageId);
     if (existing) {
       if (observations?.length) existing.observations = observations;
-      return;
+      return externalMessageId;
     }
-    this.state.archiveQueue.push({ externalMessageId, role, content, ...(observations?.length ? { observations } : {}) });
+    this.state.archiveQueue.push({
+      externalMessageId, role, content, parentExternalMessageId: parent, speakerId,
+      ...(observations?.length ? { observations } : {})
+    });
+    return externalMessageId;
   }
 
   private async flushArchiveQueue(sessionId: string, maxItems = 4): Promise<number> {
@@ -342,6 +362,8 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         externalMessageId: item.externalMessageId,
         role: item.role,
         content: item.content,
+        ...(item.parentExternalMessageId ? { parentExternalMessageId: item.parentExternalMessageId } : {}),
+        ...(item.speakerId ? { speakerId: item.speakerId } : {}),
         ...(item.observations?.length ? { observations: item.observations } : {})
       };
       let result: any;
@@ -431,7 +453,6 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.lastUserMessage = userMessage;
     // Raw transcript archival is unconditional: queue the user's exact message before any optional memory extraction.
     this.state = evaluateRules(this.state, characterId);
-    this.queueArchiveMessage("user", userMessage);
     const command = userMessage.content.trim().toLowerCase();
     let modifiedMessage: string | null = null;
     let systemMessage: string | null = null;
@@ -460,13 +481,18 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       "If no persistent update is warranted, do not emit a block."
     ].join("\n");
     {
+      const priorBranchHead = this.state.branchHeadExternalMessageId || "@latest";
       try {
         const sessionId = await this.openRemoteSession(characterId);
         // Extraction is defined over completed turns, so the current user message does
         // not need a synchronous archive before retrieval. Archive both roles after
         // the reply; never let a growing transcript backlog stall prompt generation.
         const hasLocalBacklog = (this.state.archiveQueue || []).some(item => item.role === "assistant");
-        const context = await this.remoteRequest("/api/chub/turn/context", { sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12, povCharacterId: characterId });
+        const context = await this.remoteRequest("/api/chub/turn/context", {
+          sessionId, query: userMessage.content, limit: this.config.memoryLimit || 12,
+          povCharacterId: characterId, branchHeadExternalMessageId: priorBranchHead
+        });
+        if (context.branchHeadExternalMessageId) this.state.branchHeadExternalMessageId = String(context.branchHeadExternalMessageId);
         const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
         if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
@@ -497,6 +523,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         // Do not inject infrastructure failures into the character's prompt.
       }
     }
+    // Archive the player turn only after asking the server to recover a missing
+    // branch head. If offline, @latest is resolved by the server on the next sync.
+    const userParent = this.state.branchHeadExternalMessageId || "@latest";
+    this.state.branchHeadExternalMessageId = this.queueArchiveMessage("user", userMessage, undefined, userParent);
     directions += "\n\n[RP MEMORY GROUNDING & UNCERTAINTY POLICY]\nTreat retrieved memories, active profile and explicit current-chat events as the only established continuity evidence. Never invent a past event, promise, relationship, possession, identity or world fact to fill a gap. Use only details directly entailed by the evidence: do not embellish a retrieved fact with an unrecorded origin, owner, history, cause, mechanism, physical detail, ability or consequence. For example, knowing that a character rubs a worn compass edge does not establish who gave it to them or whether its needle works. If the requested detail is absent or the graph marks it conflicted, clearly express uncertainty and ask for clarification instead of presenting a guess as canon. Distinguish what a character knows from what exists in the world.";
     if (command === "/rp status") {
       const character = ensureCharacter(this.state, characterId);
@@ -517,8 +547,10 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.ensureChatIdentity();
     const characterId = this.targetCharacter(botMessage);
     const parsed = parseUpdate(botMessage.content || "");
-    this.queueArchiveMessage("assistant", botMessage,
-      (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8));
+    const assistantParent = this.state.branchHeadExternalMessageId || "@latest";
+    this.state.branchHeadExternalMessageId = this.queueArchiveMessage("assistant", botMessage,
+      (Array.isArray(parsed.update?.memories) ? parsed.update.memories : []).filter(validMemoryObservation).slice(0,8),
+      assistantParent);
     if (this.remoteEnabled() && this.state.bridgeSessionId) {
       try {
         const sessionId = await this.openRemoteSession(characterId);
