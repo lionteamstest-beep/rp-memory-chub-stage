@@ -28,6 +28,7 @@ type RPState = {
   remoteArchivedMessages?: number;
   remoteMemoryCount?: number;
   remoteExtractionStatus?: string;
+  remoteExtractionMetrics?: { sampleCount: number; avgQueueWaitMs: number; avgTotalMs: number; avgExtractorMs: number; avgCheckerMs: number; avgEmbeddingMs: number; avgPersistenceMs: number; completed: number; errors: number };
   remoteWorkerVersion?: string;
   // Message State is branch-specific in Chub; this head is restored on swipe/jump.
   branchHeadExternalMessageId?: string;
@@ -44,7 +45,7 @@ type ChatState = {
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
-const STAGE_VERSION = "0.1.0-exp.20261229.11";
+const STAGE_VERSION = "0.1.0-exp.20261229.13";
 const MAX_MEMORIES = 300;
 const MAX_EVENTS = 100;
 const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
@@ -64,6 +65,27 @@ function initialState(worldName = "Untitled World"): RPState {
     remoteArchivedMessages: 0,
     remoteMemoryCount: 0,
     remoteExtractionStatus: "Waiting for the first archived assistant turn",
+  };
+}
+function normalizeState(value: any, worldName = "Untitled World"): RPState {
+  const base = initialState(worldName);
+  const source = value && typeof value === "object" ? value : {};
+  const world = source.world && typeof source.world === "object" ? source.world : {};
+  const metrics = source.remoteExtractionMetrics && typeof source.remoteExtractionMetrics === "object"
+    ? source.remoteExtractionMetrics : undefined;
+  return {
+    ...base,
+    ...source,
+    schemaVersion: 1,
+    world: { ...base.world, ...world },
+    characters: source.characters && typeof source.characters === "object" && !Array.isArray(source.characters) ? source.characters : {},
+    memories: Array.isArray(source.memories) ? source.memories : [],
+    rules: Array.isArray(source.rules) ? source.rules : [],
+    pendingRules: Array.isArray(source.pendingRules) ? source.pendingRules : [],
+    ruleMatches: source.ruleMatches && typeof source.ruleMatches === "object" && !Array.isArray(source.ruleMatches) ? source.ruleMatches : {},
+    events: Array.isArray(source.events) ? source.events : [],
+    archiveQueue: Array.isArray(source.archiveQueue) ? source.archiveQueue : [],
+    remoteExtractionMetrics: metrics
   };
 }
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
@@ -277,7 +299,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
-    this.state = clone(data.messageState || initialState(data.initState?.worldName || "Untitled World"));
+    this.state = normalizeState(data.messageState, data.initState?.worldName || "Untitled World");
     // Clear the obsolete pre-self-configuring token error persisted by older Stage builds.
     if (this.state.remoteStatus === "CONFIG MISSING: private access token") {
       this.state.remoteStatus = "Not tested yet · send a message";
@@ -315,7 +337,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   async setState(state: MessageState): Promise<void> {
-    if (state && state.schemaVersion === 1) this.state = clone(state);
+    if (state && state.schemaVersion === 1) this.state = normalizeState(state, this.state.world?.name || "Untitled World");
     this.ensureChatIdentity();
   }
 
@@ -511,6 +533,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         if (context.branchHeadExternalMessageId && !(this.state.archiveQueue || []).length) {
           this.state.branchHeadExternalMessageId = String(context.branchHeadExternalMessageId);
         }
+        this.state.remoteExtractionMetrics = context.extractionMetrics || this.state.remoteExtractionMetrics;
         const memoryReady = !hasLocalBacklog && context.memoryFreshness?.ready !== false;
         const memories = memoryReady ? (context.memories || []).filter((m: any) => Number(m.confidence ?? 0) >= 0.35) : [];
         if (hasLocalBacklog || (context.memoryFreshness && context.memoryFreshness.ready === false)) {
@@ -641,6 +664,9 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       <div style={{marginTop:11}}>
         <div style={{fontWeight:650,marginBottom:3}}>Memory extraction</div>
         <div style={{...muted,fontSize:12}}>{this.state.remoteExtractionStatus || "Waiting for archived turns"}</div>
+        {(this.state.remoteExtractionMetrics?.sampleCount ?? 0) > 0 && <div style={{...muted,fontSize:11,marginTop:5}}>
+          Recent average ({this.state.remoteExtractionMetrics!.sampleCount} jobs): total {(this.state.remoteExtractionMetrics!.avgTotalMs / 1000).toFixed(1)}s · queue {(this.state.remoteExtractionMetrics!.avgQueueWaitMs / 1000).toFixed(1)}s · extractor {(this.state.remoteExtractionMetrics!.avgExtractorMs / 1000).toFixed(1)}s · checker {(this.state.remoteExtractionMetrics!.avgCheckerMs / 1000).toFixed(1)}s
+        </div>}
       </div>
       <div style={{marginTop:10,paddingTop:9,borderTop:"1px solid rgba(148,163,184,.18)"}}>
         <div style={{...muted,fontSize:12}}><strong style={{color:"#cbd5e1"}}>Server:</strong> {serverStatus}</div>

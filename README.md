@@ -23,9 +23,9 @@ The bridge applies per-session request limits and a bootstrap limit for new sess
 ## Persistence and extraction
 
 - Every non-empty user and assistant message is archived verbatim to the remote D1 transcript independently of model-generated tags or memory instructions.
-- The bridge queues an extraction job for each assistant turn and analyzes only the active message-parent lineage, excluding sibling swipe branches. An independent second model (`@cf/mistralai/mistral-small-3.1-24b-instruct`) verifies every candidate against its exact source quote before acceptance.
-- Extraction is constrained to explicit, durable, story-relevant facts. It excludes filler, transient narration, speculation and out-of-character personal details.
-- Accepted memories are stored in the seven RP Memory layers: core, character, relationship, story, semantic, episodic and world lore.
+- The bridge queues extraction jobs in FIFO order and analyzes up to 24 messages from the active message-parent lineage, excluding sibling swipe branches. The semantic extractor searches for durable facts, entities, concepts, temporal changes and supported relationships; it can cite multiple exact source messages for one fact. An independent second model (`@cf/mistralai/mistral-small-3.1-24b-instruct`) checks the combined evidence before acceptance.
+- Extraction compares new turns with existing verified memories to detect duplicates and changes, while treating that context as orientation rather than evidence. Unsupported links, leading questions and ambiguous pronouns are not promoted to canon.
+- Accepted memories are stored in the seven RP Memory layers: core, character, relationship, story, semantic, episodic and world lore. Exact evidence quotes are persisted per candidate and accepted memory; graph retrieval expands one hop from semantically matched memories.
 - The bridge reserves up to 7,500 Workers AI neurons/day for extraction and verification (25 attempts × 300 reserved neurons), plus up to 2,000 estimated neurons/day for embeddings. This keeps the planned reservation below the published 10,000-neuron free allowance, but actual model usage and Cloudflare limits can still cause jobs to wait.
 - Raw transcript archival continues even if AI extraction is unavailable or the daily AI allowance is exhausted.
 - The Stage displays archived-message and remote-memory counts separately from its local state memories.
@@ -45,8 +45,8 @@ The deployed Worker source is maintained in `worker/index.js`. It requires:
 - Workers AI binding `AI`
 - secret binding `RP_CHUB_API_TOKEN`
 
-The D1 schema includes `memory_extraction_jobs`, `ai_usage_daily` and additive migrations `0003_semantic_graph_memory.sql` and `0004_branch_aware_transcript.sql`. Apply both migrations before deploying this Worker revision; they preserve existing transcript and memory rows.
+The D1 schema includes `memory_extraction_jobs`, `ai_usage_daily` and additive migrations `0003_semantic_graph_memory.sql`, `0004_branch_aware_transcript.sql` and `0005_evidence_and_extraction_metrics.sql`. Apply all three migrations before deploying this Worker revision; migration 0005 adds evidence provenance and per-stage extraction timing without rewriting existing memory or transcript rows. The bridge reports recent average queue, total, extractor and checker durations to the Stage.
 
 ## Validation
 
-A passing Stage build confirms compilation only. A real Chub turn is still required to verify end-to-end archival, AI extraction, candidate acceptance and memory retrieval against the deployed Worker.
+A passing Stage build and unit tests confirm code-level behavior only. A real Chub turn is still required to verify end-to-end archival, AI extraction, candidate acceptance, evidence persistence and graph-assisted memory retrieval against the deployed Worker.

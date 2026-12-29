@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   normalizeText, tokenize, cosineSimilarity, rankMemories,
-  isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary
+  isNearDuplicate, canonicalEntityKey, validGraphRelation, graphRelationRelevant, buildActiveSummary
 } from "../memory-core.mjs";
 
 test("normalization is Unicode-aware and canonicalizes Persian/English text", () => {
@@ -51,4 +51,22 @@ test("active memory summary is layered, deduplicated and bounded", () => {
   assert.ok(summary.startsWith("[core]"));
   assert.equal((summary.match(/Mira is the keeper/g) || []).length, 1);
   assert.ok(summary.length <= 500);
+});
+
+
+test("graph retrieval expands one hop from semantically matched memories", () => {
+  const relation = {
+    source_memory_id: 12,
+    subject_entity_id: 4,
+    object_entity_id: 9,
+    subject: "Mika",
+    predicate: "trusts",
+    object_value: "Yuto",
+    status: "active"
+  };
+  assert.equal(graphRelationRelevant("who betrayed her?", relation, new Set([4]), new Set()), true);
+  assert.equal(graphRelationRelevant("who betrayed her?", { ...relation, source_memory_id: 99 }, new Set(), new Set([99])), true);
+  assert.equal(graphRelationRelevant("who betrayed her?", { ...relation, source_memory_id: 99 }, new Set(), new Set()), false);
+  assert.equal(graphRelationRelevant("", relation, new Set(), new Set()), true);
+  assert.equal(graphRelationRelevant("", { ...relation, status: "conflicted" }, new Set(), new Set()), false);
 });

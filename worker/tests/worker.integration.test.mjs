@@ -50,6 +50,8 @@ function createDatabase() {
   db.exec(migration);
   const branchMigration=readFileSync(new URL("../migrations/0004_branch_aware_transcript.sql",import.meta.url),"utf8");
   db.exec(branchMigration);
+  const evidenceMetricsMigration=readFileSync(new URL("../migrations/0005_evidence_and_extraction_metrics.sql",import.meta.url),"utf8");
+  db.exec(evidenceMetricsMigration);
   return db;
 }
 
@@ -61,7 +63,7 @@ function makeAI() {
     }
     const transcript=String(input.messages?.[1]?.content||"");
     if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct") {
-      const marker="CLAIMS TO CHECK:\\n";
+      const marker="CLAIMS TO CHECK:\n";
       const raw=transcript.includes(marker)?transcript.split(marker)[1]:"[]";
       const claims=JSON.parse(raw);
       return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:true,reason:"evidence supports claim"}))}),usage:{neurons:2}};
@@ -78,7 +80,7 @@ function makeAI() {
       layer:"story",content:"Mira's obsidian compass points toward the drowned archive.",
       importance:5,confidence:0.99,
       evidenceQuote:"Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.",evidenceMessageId:1,
-      entities:[{name:"Mira",type:"character",role:"subject"},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
+      entities:[{name:"Mira",type:"character",role:"subject",aliases:["M. Vale"]},{name:"obsidian compass",type:"object"},{name:"drowned archive",type:"location"}],
       concepts:["navigation artifact","hidden archive"],
       relations:[
         {subject:"Mira",predicate:"owns",object:"obsidian compass",valid_from:"Year 1",supersedes_previous:false,confidence:0.99},
@@ -111,6 +113,18 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   await commit("user","1","Remember FIRST_FACT: Mira's obsidian compass points toward the drowned archive.");
   await commit("assistant","1","The compass is now part of the established story.");
 
+  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidate_evidence").get().n >= 1,"candidate keeps exact source evidence; jobs="+JSON.stringify(sqlite.prepare("SELECT status,last_error FROM memory_extraction_jobs").all())+" metrics="+JSON.stringify(sqlite.prepare("SELECT outcome,error FROM memory_extraction_metrics").all()));
+  assert.ok(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_evidence").get().n >= 1,"accepted memory keeps exact source evidence");
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_entity_aliases WHERE canonical_alias='m vale'").get().n,1,"explicit aliases are stored against their canonical entity");
+  const aliasRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"M. Vale",limit:12},tokenA);
+  assert.ok(aliasRecall.body.relations.some(relation=>relation.subject==="Mira"),"an explicit alias resolves to the same graph entity");
+  assert.ok(aliasRecall.body.memories.some(memory=>memory.content.includes("obsidian compass")),"an explicit alias retrieves memories linked to the canonical entity");
+  const firstMetric=sqlite.prepare("SELECT outcome,extractor_calls,total_ms,transcript_messages FROM memory_extraction_metrics ORDER BY job_id LIMIT 1").get();
+  assert.equal(firstMetric.outcome,"completed");
+  assert.ok(firstMetric.extractor_calls>=1);
+  assert.ok(firstMetric.total_ms>=0);
+  assert.ok(firstMetric.transcript_messages>=1);
+
   const multilingual=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"کدام ابزار مسیر آرشیو غرق‌شده را نشان می‌دهد؟",limit:12},tokenA);
   assert.equal(multilingual.status,200);
   assert.equal(multilingual.body.retrievalMode,"hybrid-vector+lexical+graph");
@@ -118,6 +132,8 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   assert.equal(multilingual.body.activeSummary.includes("obsidian compass"),false,"episodic story facts stay in archival memory, not the active profile");
   assert.ok(multilingual.body.entities.some(entity=>entity.name==="obsidian compass"));
   assert.ok(multilingual.body.concepts.some(concept=>concept.name==="navigation artifact"));
+  const graphExpanded=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"What instrument guides Mira toward that place?",limit:12},tokenA);
+  assert.ok(graphExpanded.body.relations.some(relation=>relation.object_value==="drowned archive"),"graph relations attached to semantically retrieved memories expand one hop");
 
   // A legacy test fixture accidentally landed in this exact production scope.
   // Keep it stored for audit, but it must never be visible as story canon.
@@ -238,7 +254,7 @@ test("independent fact checker rejects unsupported claims without losing transcr
     }
     if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct"){
       const user=String(input.messages?.[1]?.content||"");
-      const raw=user.split("CLAIMS TO CHECK:\\n")[1]||"[]";
+      const raw=user.split("CLAIMS TO CHECK:\n")[1]||"[]";
       const claims=JSON.parse(raw);
       return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:false,reason:"quote does not prove ownership"}))}),usage:{neurons:1}};
     }
@@ -265,7 +281,7 @@ test("independent fact checker rejects unsupported claims without losing transcr
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE story_id='checker-story'").get().n,0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id='checker-story'").get().n,0);
   const job=sqlite.prepare("SELECT status FROM memory_extraction_jobs WHERE conversation_id=(SELECT conversation_id FROM chub_sessions WHERE id=?)").get(sessionId);
-  assert.equal(job.status,"completed","a rejected claim is a successful verification outcome, not a failed extraction");
+  assert.equal(job.status,"completed","a rejected claim is a successful verification outcome, not a failed extraction; job="+JSON.stringify(job)+" metrics="+JSON.stringify(sqlite.prepare("SELECT outcome,error FROM memory_extraction_metrics").all()));
   sqlite.close();
 });
 
