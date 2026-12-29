@@ -637,7 +637,7 @@ async function processNextExtraction(env, conversationId = null) {
       const verdicts = parseExtractorJson(checkerText)?.verdicts;
       if (!Array.isArray(verdicts)) throw new Error("Independent fact checker returned no verdict list");
       const byIndex = new Map(verdicts.filter(v => Number.isInteger(v?.index)).map(v => [v.index, v]));
-      if (items.some((_, index) => !byIndex.has(index))) throw new Error("Independent fact checker omitted one or more claims");
+      if (items.some((_, index) => !byIndex.has(index))) throw new Error("Independent fact checker omitted claims: expected " + items.length + ", received indexes " + JSON.stringify(Array.from(byIndex.keys())));
       items = items.filter((item, index) => byIndex.get(index)?.ok === true);
       timings.checkerMs = Date.now() - checkerStartedAt;
       checkerNeurons = Number(checked?.usage?.neurons || 0);
