@@ -141,10 +141,12 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
 
   await commit("user","2","SECOND_FACT: In Year 2, Mira replaces the obsidian compass with a silver compass.");
   await commit("assistant","2","Mira now carries the silver compass.");
-  const relationRows=sqlite.prepare("SELECT r.status,r.valid_to,e.display_name AS subject,r.predicate,r.object_value FROM memory_relations r JOIN memory_entities e ON e.id=r.subject_entity_id WHERE r.story_id='story-A' AND r.character_id='character-A' ORDER BY r.id").all();
+  const relationRows=sqlite.prepare("SELECT r.id,r.supersedes_relation_id,r.status,r.valid_to,e.display_name AS subject,r.predicate,r.object_value FROM memory_relations r JOIN memory_entities e ON e.id=r.subject_entity_id WHERE r.story_id='story-A' AND r.character_id='character-A' ORDER BY r.id").all();
   assert.equal(relationRows.length,3);
-  assert.equal(relationRows[0].status,"superseded");
-  assert.equal(relationRows[0].valid_to,"Year 2");
+  // Old relation rows remain immutable so a sibling swipe can still see its canon.
+  // The newer relation points to the superseded row; effective status is branch-derived.
+  assert.equal(relationRows[0].status,"active");
+  assert.equal(Number(relationRows[2].supersedes_relation_id),Number(relationRows[0].id));
   assert.equal(relationRows[2].status,"active");
   assert.equal(relationRows[2].object_value,"silver compass");
   const graphRecall=await call(env,"/api/chub/turn/context",{sessionId:sessionA,query:"Which compass does Mira own?",limit:12},tokenA);
@@ -156,7 +158,7 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
 
 test("branch lineage isolates swipe memories and recovers the last head after reload",async()=>{
   const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
-  const token="g".repeat(64);
+  const token="7".repeat(64);
   const opened=await call(env,"/api/chub/session/open",{
     externalSessionId:"branch-chat",clientToken:token,storyId:"branch-story",characterId:"branch-character",
     title:"Branch test",story:{title:"Branch test"},character:{name:"Mira"}
@@ -245,7 +247,7 @@ test("independent fact checker rejects unsupported claims without losing transcr
       evidenceQuote:"Mira carries a red compass.",evidenceMessageId:1
     }]}),usage:{neurons:2}};
   }}};
-  const token="h".repeat(64);
+  const token="8".repeat(64);
   const opened=await call(env,"/api/chub/session/open",{
     externalSessionId:"checker-chat",clientToken:token,storyId:"checker-story",characterId:"checker-character",
     title:"Checker test",story:{title:"Checker test"},character:{name:"Mira"}
