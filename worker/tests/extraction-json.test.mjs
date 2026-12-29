@@ -80,6 +80,7 @@ test("legacy single-quote evidence remains backward compatible", () => {
 
 test("extraction context now includes up to 24 messages without mixing sibling branches", () => {
   assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("LIMIT 24"));
+  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("ORDER BY lineage.depth ASC"), "branch transcript rows are reversed into chronological order");
   assert.ok(LEGACY_EXTRACTION_TRANSCRIPT_SQL.includes("LIMIT 24"));
   assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("parent_message_id"));
 });
