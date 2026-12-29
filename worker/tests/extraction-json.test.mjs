@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "../extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "../extraction-json.mjs";
 
 test("extractor accepts a valid JSON object", () => {
   assert.deepEqual(parseExtractorJson('{"memories":[]}'), { memories: [] });
@@ -26,8 +26,11 @@ test("extractor rejects truncated JSON instead of silently storing partial facts
   assert.throws(() => parseExtractorJson('{"memories":[{"content":"unfinished'), /incomplete JSON/);
 });
 
-test("queued extraction transcript is bounded to its source message", () => {
-  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("SELECT id,role,content FROM messages WHERE conversation_id=? AND id<=? ORDER BY id DESC LIMIT 12"));
+test("queued extraction transcript follows only the selected branch parent chain", () => {
+  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("WITH RECURSIVE lineage"));
+  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("parent_message_id"));
+  assert.ok(EXTRACTION_TRANSCRIPT_SQL.includes("WHERE id=? AND conversation_id=?"));
+  assert.ok(LEGACY_EXTRACTION_TRANSCRIPT_SQL.includes("conversation_id=? AND id<=?"));
 });
 
 test("extraction transcript is restored to chronological order", () => {
