@@ -1,0 +1,31 @@
+name: Validate RP Memory Semantic Upgrade
+
+on:
+  push:
+    branches:
+      - feature/rp-memory-deep-semantic-2026-12-29
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker-and-stage-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '21.7.1'
+          cache: yarn
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+      - name: Check Worker syntax
+        run: |
+          node --check worker/index.js
+          node --check worker/memory-core.mjs
+          node --check worker/extraction-json.mjs
+      - name: Run memory unit and regression tests
+        run: yarn test:memory
+      - name: Build Chub Stage
+        run: yarn build
