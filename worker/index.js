@@ -681,7 +681,12 @@ async function commitMessage(env, x, ctx) {
   let duplicate = false;
   if (saved) {
     if (saved.session_id !== sessionId || saved.role !== role || saved.content_hash !== contentHash) fail("Message ID replayed with different content", 409);
-    if (hasExplicitParent && Number(saved.parent_message_id || 0) !== Number(parentMessageId || 0)) fail("Message ID replayed under a different branch parent", 409);
+    // @latest is a recovery sentinel, not a literal parent. On an idempotent
+    // retry the session head has advanced, so compare only explicit parent IDs.
+    if (hasExplicitParent && parentExternalMessageId !== "@latest" &&
+        Number(saved.parent_message_id || 0) !== Number(parentMessageId || 0)) {
+      fail("Message ID replayed under a different branch parent", 409);
+    }
     duplicate = true;
   } else {
     try {
