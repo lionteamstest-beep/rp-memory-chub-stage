@@ -65,7 +65,7 @@ test("graph retrieval expands one hop from semantically matched memories", () =>
     status: "active"
   };
   assert.equal(graphRelationRelevant("who betrayed her?", relation, new Set([4]), new Set()), true);
-  assert.equal(graphRelationRelevant("who betrayed her?", { ...relation, source_memory_id: 99 }, new Set(), new Set([12])), true);
+  assert.equal(graphRelationRelevant("who betrayed her?", { ...relation, source_memory_id: 99 }, new Set(), new Set([99])), true);
   assert.equal(graphRelationRelevant("who betrayed her?", { ...relation, source_memory_id: 99 }, new Set(), new Set()), false);
   assert.equal(graphRelationRelevant("", relation, new Set(), new Set()), true);
   assert.equal(graphRelationRelevant("", { ...relation, status: "conflicted" }, new Set(), new Set()), false);
