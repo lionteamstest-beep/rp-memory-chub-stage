@@ -1,11 +1,12 @@
 "use strict";
 
 import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
-import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "./extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261229.10";
+const WORKER_VERSION = "0.1.0-exp.20261229.11";
+const CHECKER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
 function response(data, status, origin) {
   const headers = {
@@ -93,7 +94,7 @@ async function embedTexts(env, texts) {
   if (!env.AI || typeof env.AI.run !== "function" || !texts.length) return [];
   const cleaned = texts.map(value => clean(value, 6000));
   const estimatedTokens = Math.max(1, Math.ceil(cleaned.reduce((sum, value) => sum + value.length, 0) / 4));
-  const reserve = await env.DB.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons,embedding_reserved_neurons,embedding_requests) VALUES(?,0,0,0,?,1) ON CONFLICT(day) DO UPDATE SET embedding_reserved_neurons=embedding_reserved_neurons+excluded.embedding_reserved_neurons,embedding_requests=embedding_requests+1,updated_at=CURRENT_TIMESTAMP WHERE embedding_reserved_neurons+excluded.embedding_reserved_neurons<=3000 AND embedding_requests<300 RETURNING embedding_requests").bind(new Date().toISOString().slice(0,10), estimatedTokens * 0.002).first();
+  const reserve = await env.DB.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons,embedding_reserved_neurons,embedding_requests) VALUES(?,0,0,0,?,1) ON CONFLICT(day) DO UPDATE SET embedding_reserved_neurons=embedding_reserved_neurons+excluded.embedding_reserved_neurons,embedding_requests=embedding_requests+1,updated_at=CURRENT_TIMESTAMP WHERE embedding_reserved_neurons+excluded.embedding_reserved_neurons<=2000 AND embedding_requests<200 RETURNING embedding_requests").bind(new Date().toISOString().slice(0,10), estimatedTokens * 0.002).first();
   if (!reserve) return [];
   const result = await env.AI.run("@cf/baai/bge-m3", { text: cleaned, truncate_inputs: true });
   return embeddingVectors(result, cleaned.length);
@@ -135,7 +136,21 @@ async function entityId(env, storyId, characterId, name, type) {
   const row = await env.DB.prepare("SELECT id FROM memory_entities WHERE story_id=? AND character_id=? AND canonical_name=?").bind(storyId, characterId, canonical).first();
   return row ? Number(row.id) : null;
 }
+async function messageLineageIds(env, headMessageId) {
+  const id = Number(headMessageId || 0);
+  if (!Number.isSafeInteger(id) || id <= 0) return new Set();
+  const rows = await env.DB.prepare(
+    "WITH RECURSIVE lineage(id,parent_message_id,depth) AS (" +
+    " SELECT id,parent_message_id,0 FROM messages WHERE id=?" +
+    " UNION ALL SELECT parent.id,parent.parent_message_id,lineage.depth+1 FROM messages parent" +
+    " JOIN lineage ON parent.id=lineage.parent_message_id WHERE lineage.depth<5000" +
+    ") SELECT id FROM lineage"
+  ).bind(id).all();
+  return new Set((rows.results || []).map(row => Number(row.id)));
+}
+
 async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
+  const lineageIds = await messageLineageIds(env, sourceMessageId);
   const witnesses = JSON.stringify([scope.characterId]), entityIds = new Map();
   for (const entity of (Array.isArray(item.entities) ? item.entities.slice(0,12) : [])) {
     if (!entity || typeof entity.name !== "string") continue;
@@ -155,13 +170,14 @@ async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
     const objectId=entityIds.get(canonicalEntityKey(relation.object)) || await entityId(env,scope.storyId,scope.characterId,relation.object,"unknown");
     if(!subjectId || !objectId) continue;
     const predicate=clean(relation.predicate,120).toLocaleLowerCase();
-    const existing=await env.DB.prepare("SELECT id,object_value FROM memory_relations WHERE story_id=? AND character_id=? AND subject_entity_id=? AND predicate=? AND status IN ('active','conflicted') ORDER BY id DESC LIMIT 20").bind(scope.storyId,scope.characterId,subjectId,predicate).all();
+    const existing=await env.DB.prepare("SELECT id,object_value,source_message_id FROM memory_relations WHERE story_id=? AND character_id=? AND subject_entity_id=? AND predicate=? AND status IN ('active','conflicted') ORDER BY id DESC LIMIT 50").bind(scope.storyId,scope.characterId,subjectId,predicate).all();
     let status="active", supersedesId=null;
-    for(const previous of (existing.results||[])){
+    // A correction in one swipe must not rewrite facts in sibling swipes.
+    const branchExisting=(existing.results||[]).filter(previous=>previous.source_message_id==null||lineageIds.has(Number(previous.source_message_id)));
+    for(const previous of branchExisting){
       if(canonicalEntityKey(previous.object_value)===canonicalEntityKey(relation.object)) continue;
-      if(relation.supersedes_previous===true){
-        await env.DB.prepare("UPDATE memory_relations SET status='superseded',valid_to=COALESCE(?,CURRENT_TIMESTAMP) WHERE id=?").bind(clean(relation.valid_from,80)||null,previous.id).run(); supersedesId=Number(previous.id);
-      } else { status="conflicted"; await env.DB.prepare("UPDATE memory_relations SET status='conflicted' WHERE id=?").bind(previous.id).run(); }
+      if(relation.supersedes_previous===true){ supersedesId=Number(previous.id); }
+      else { status="conflicted"; }
     }
     await env.DB.prepare("INSERT INTO memory_relations(story_id,character_id,subject_entity_id,predicate,object_entity_id,object_value,valid_from,valid_to,status,confidence,source_memory_id,source_message_id,witness_ids_json,supersedes_relation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(scope.storyId,scope.characterId,subjectId,predicate,objectId,clean(relation.object,240),clean(relation.valid_from,80)||null,clean(relation.valid_to,80)||null,status,clamp(relation.confidence,0,1,item.confidence||0.85),memoryId,sourceMessageId,witnesses,supersedesId).run();
   }
@@ -243,6 +259,18 @@ async function retrieveContext(env, x, ctx) {
   const session = await env.DB.prepare("SELECT * FROM chub_sessions WHERE id=?").bind(sessionId).first();
   if (!session) fail("Session not found", 404);
   const pov = session.character_id, query = clean(x.query, 6000);
+  const requestedHead = clean(x.branchHeadExternalMessageId, 512);
+  let headRow = null;
+  if (requestedHead && requestedHead !== "@latest") {
+    headRow = await env.DB.prepare("SELECT id,external_message_id FROM messages WHERE session_id=? AND external_message_id=?").bind(sessionId, requestedHead).first();
+  }
+  if (!headRow && session.last_message_id) {
+    headRow = await env.DB.prepare("SELECT id,external_message_id FROM messages WHERE id=? AND session_id=?").bind(session.last_message_id, sessionId).first();
+  }
+  if (!headRow) {
+    headRow = await env.DB.prepare("SELECT id,external_message_id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 1").bind(sessionId).first();
+  }
+  const branchMessageIds = await messageLineageIds(env, headRow?.id);
   const extractionFreshness = await drainConversationExtractions(env, session.conversation_id);
   // Opportunistically advance the shared extraction backlog without delaying
   // this retrieval response. This also lets queued jobs progress on reads.
@@ -270,15 +298,52 @@ async function retrieveContext(env, x, ctx) {
   } finally {
     if (embeddingTimer) clearTimeout(embeddingTimer);
   }
-  const result = await env.DB.prepare("SELECT id,layer,content,importance,confidence,witness_ids_json,created_at,embedding_json FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY importance DESC,confidence DESC,id DESC LIMIT 500").bind(session.story_id, session.character_id).all();
-  const relationStates = await env.DB.prepare("SELECT source_memory_id,SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,SUM(CASE WHEN status='superseded' THEN 1 ELSE 0 END) AS superseded_count FROM memory_relations WHERE story_id=? AND character_id=? GROUP BY source_memory_id").bind(session.story_id,session.character_id).all();
-  const fullySuperseded = new Set((relationStates.results||[]).filter(row=>Number(row.active_count||0)===0&&Number(row.superseded_count||0)>0).map(row=>Number(row.source_memory_id)));
-  const visible = (result.results || []).filter(memory => { let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {} return (witnesses.includes("*") || witnesses.includes(pov)) && !fullySuperseded.has(Number(memory.id)); });
+  const result = await env.DB.prepare(
+    "SELECT m.id,m.layer,m.content,m.importance,m.confidence,m.witness_ids_json,m.created_at,m.embedding_json,c.source_message_id " +
+    "FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id " +
+    "WHERE m.story_id=? AND m.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' " +
+    "ORDER BY m.importance DESC,m.confidence DESC,m.id DESC LIMIT 500"
+  ).bind(session.story_id, session.character_id).all();
+  const branchRows = (result.results || []).filter(memory => memory.source_message_id == null || branchMessageIds.has(Number(memory.source_message_id)));
+  const branchMemoryIds = new Set(branchRows.map(memory => Number(memory.id)));
+  const branchRelations = await env.DB.prepare(
+    "SELECT id,source_memory_id,supersedes_relation_id,status,source_message_id FROM memory_relations WHERE story_id=? AND character_id=? ORDER BY id"
+  ).bind(session.story_id,session.character_id).all();
+  const visibleRelationRows = (branchRelations.results || []).filter(relation =>
+    branchMemoryIds.has(Number(relation.source_memory_id)) &&
+    (relation.source_message_id == null || branchMessageIds.has(Number(relation.source_message_id)))
+  );
+  const supersededRelationIds = new Set(visibleRelationRows.map(relation => Number(relation.supersedes_relation_id)).filter(Boolean));
+  const fullySuperseded = new Set();
+  const relationByMemory = new Map();
+  for (const relation of visibleRelationRows) {
+    const memoryId = Number(relation.source_memory_id);
+    if (!relationByMemory.has(memoryId)) relationByMemory.set(memoryId, []);
+    relationByMemory.get(memoryId).push(relation);
+  }
+  for (const [memoryId, relationsForMemory] of relationByMemory) {
+    if (relationsForMemory.length && relationsForMemory.every(relation => supersededRelationIds.has(Number(relation.id)))) fullySuperseded.add(memoryId);
+  }
+  const visible = branchRows.filter(memory => {
+    let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {}
+    return (witnesses.includes("*") || witnesses.includes(pov)) && !fullySuperseded.has(Number(memory.id));
+  });
   const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
   const tokens = tokenize(query);
-  const graphRows = await env.DB.prepare("SELECT r.id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 100").bind(session.story_id,session.character_id).all();
-  const relations = (graphRows.results||[]).filter(relation => { let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{} if(!(witnesses.includes("*")||witnesses.includes(pov))) return false; if(!tokens.length) return relation.status==='active'; const haystack=tokenize(relation.subject+' '+relation.predicate+' '+relation.object_value); return tokens.some(token=>haystack.includes(token)); }).slice(0,8).map(({witness_ids_json,...relation})=>relation);
+  const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
+  const relations = (graphRows.results||[]).filter(relation => {
+    if (!branchMemoryIds.has(Number(relation.source_memory_id))) return false;
+    if (!visibleRelationRows.some(row => Number(row.id) === Number(relation.id))) return false;
+    let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{}
+    if(!(witnesses.includes("*")||witnesses.includes(pov))) return false;
+    const effectiveStatus = supersededRelationIds.has(Number(relation.id)) ? "superseded" : relation.status;
+    if (!tokens.length) return effectiveStatus === "active";
+    const haystack=tokenize(relation.subject+" "+relation.predicate+" "+relation.object_value);
+    return tokens.some(token=>haystack.includes(token));
+  }).slice(0,8).map(({witness_ids_json,source_memory_id,...relation})=>({
+    ...relation, status: supersededRelationIds.has(Number(relation.id)) ? "superseded" : relation.status
+  }));
   const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const [entityRows,conceptRows] = await Promise.all([
     env.DB.prepare("SELECT e.display_name,e.entity_type,l.role,l.confidence,l.memory_id,m.witness_ids_json FROM memory_entity_links l JOIN memory_entities e ON e.id=l.entity_id JOIN memories m ON m.id=l.memory_id WHERE m.story_id=? AND m.character_id=? ORDER BY l.confidence DESC LIMIT 200").bind(session.story_id,session.character_id).all(),
@@ -300,23 +365,20 @@ async function retrieveContext(env, x, ctx) {
     conceptSeen.add(key); concepts.push({name:concept.display_name,confidence:concept.confidence});
     if(concepts.length>=10) break;
   }
-  const [memoryCount,messageCount] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM memories WHERE story_id=? AND character_id=? AND content NOT LIKE 'TEST-ONLY MEMORY:%'").bind(session.story_id,session.character_id).first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first()
-  ]);
+  const messageCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id=?").bind(sessionId).first();
   // Rebuild the injected profile from the filtered live rows instead of trusting
   // a possibly stale cached summary that may predate test-fixture quarantine.
   const profileLayers = new Set(["core","character","relationship","world_lore","semantic"]);
   const activeSummary = buildActiveSummary(visible.filter(memory => profileLayers.has(memory.layer)), 3200);
-  return { sessionId,storyId:session.story_id,characterId:session.character_id,memories,relations,entities,concepts,activeSummary,retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:Number(memoryCount?.n||0),archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness };
+  return { sessionId,storyId:session.story_id,characterId:session.character_id,branchHeadExternalMessageId:headRow?.external_message_id||null,memories,relations,entities,concepts,activeSummary,retrievalMode:queryVector.length?"hybrid-vector+lexical+graph":"lexical+graph-fallback",memoryCount:visible.length,archivedMessages:Number(messageCount?.n||0),memoryFreshness:extractionFreshness };
 }
 
 async function reserveAiBudget(env) {
   const day = new Date().toISOString().slice(0, 10);
   const row = await env.DB.prepare(
-    "INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,1,100,0) " +
-    "ON CONFLICT(day) DO UPDATE SET requests=requests+1,reserved_neurons=reserved_neurons+100,updated_at=CURRENT_TIMESTAMP " +
-    "WHERE requests<90 AND reserved_neurons+100<=9000 RETURNING requests"
+    "INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,1,300,0) " +
+    "ON CONFLICT(day) DO UPDATE SET requests=requests+1,reserved_neurons=reserved_neurons+300,updated_at=CURRENT_TIMESTAMP " +
+    "WHERE requests<25 AND reserved_neurons+300<=7500 RETURNING requests"
   ).bind(day).first();
   return !!row;
 }
@@ -324,7 +386,7 @@ async function reserveAiBudget(env) {
 async function processNextExtraction(env, conversationId = null) {
   if (!env.AI || typeof env.AI.run !== "function") return { status: "unavailable" };
   await env.DB.prepare(
-    "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, " +
+    "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=5 THEN 'failed' ELSE 'pending' END, " +
     "last_error=COALESCE(last_error,'Recovered abandoned extraction lease') " +
     "WHERE status='processing' AND COALESCE(processed_at,created_at) < datetime('now','-5 minutes')"
   ).run();
@@ -348,8 +410,17 @@ async function processNextExtraction(env, conversationId = null) {
   try {
     const rows = await env.DB.prepare(
       EXTRACTION_TRANSCRIPT_SQL
-    ).bind(job.conversation_id, job.source_message_id).all();
-    const transcript = formatExtractionTranscript(rows.results || []);
+    ).bind(job.source_message_id, job.conversation_id).all();
+    let transcriptRows = rows.results || [];
+    if (transcriptRows.length <= 1) {
+      const source = await env.DB.prepare("SELECT parent_message_id FROM messages WHERE id=?").bind(job.source_message_id).first();
+      if (!source?.parent_message_id) {
+        const legacy = await env.DB.prepare(LEGACY_EXTRACTION_TRANSCRIPT_SQL)
+          .bind(job.conversation_id, job.source_message_id).all();
+        if ((legacy.results || []).length > transcriptRows.length) transcriptRows = legacy.results;
+      }
+    }
+    const transcript = formatExtractionTranscript(transcriptRows);
 
     const systemPrompt =
       "You are a long-term memory curator. Extract only explicit, durable, story-relevant facts from the transcript. " +
@@ -410,7 +481,7 @@ async function processNextExtraction(env, conversationId = null) {
         );
       }
     }
-    const items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({
+    let items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({
       ...item,
       content: clean(item?.content, 1200),
       importance: Math.round(Number(item?.importance)),
@@ -424,22 +495,59 @@ async function processNextExtraction(env, conversationId = null) {
         item.evidenceQuote.length < 12 || !Number.isSafeInteger(item.evidenceMessageId)) return false;
       return hasExactEvidence(item, rows.results || []);
     });
+    let checkerNeurons = 0;
+    if (items.length) {
+      const claims = items.map((item, index) => ({
+        index, claim: item.content, evidenceQuote: item.evidenceQuote,
+        evidenceMessageId: item.evidenceMessageId
+      }));
+      const checked = await env.AI.run(CHECKER_MODEL, {
+        messages: [
+          { role: "system", content:
+            "You are an independent, strict fact checker for persistent roleplay memory. " +
+            "For every indexed claim, return ok=true only when the exact cited quote from the stated message directly proves the complete claim, including the correct person and tense. " +
+            "Reject inferred origins, ownership, motives, feelings, promises, dates, consequences, hypotheticals, lies, and unsupported embellishment. " +
+            "Return JSON only: {\\"verdicts\\":[{\\"index\\":0,\\"ok\\":true,\\"reason\\":\\"\\"}]}."
+          },
+          { role: "user", content: "SOURCE TRANSCRIPT:\\n" + transcript + "\\n\\nCLAIMS TO CHECK:\\n" + JSON.stringify(claims) }
+        ],
+        max_tokens: 1000, temperature: 0, response_format: { type: "json_object" }
+      });
+      const checkerText = typeof checked?.response === "string" ? checked.response
+        : checked?.response && typeof checked.response === "object" ? JSON.stringify(checked.response)
+        : typeof checked?.choices?.[0]?.message?.content === "string" ? checked.choices[0].message.content : "";
+      if (!checkerText) throw new Error("Independent fact checker returned no JSON content");
+      const verdicts = parseExtractorJson(checkerText)?.verdicts;
+      if (!Array.isArray(verdicts)) throw new Error("Independent fact checker returned no verdict list");
+      const byIndex = new Map(verdicts.filter(v => Number.isInteger(v?.index)).map(v => [v.index, v]));
+      if (items.some((_, index) => !byIndex.has(index))) throw new Error("Independent fact checker omitted one or more claims");
+      items = items.filter((item, index) => byIndex.get(index)?.ok === true);
+      checkerNeurons = Number(checked?.usage?.neurons || 0);
+    }
     let extractedCount = 0, acceptedCount = 0;
     const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => {
       console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error));
       return [];
     });
+    const branchLineage = await messageLineageIds(env, job.source_message_id);
     const existingResult = await env.DB.prepare(
-      "SELECT id,layer,content,embedding_json FROM memories WHERE story_id=? AND character_id=? ORDER BY id DESC LIMIT 500"
+      "SELECT m.id,m.layer,m.content,m.embedding_json,c.source_message_id FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id WHERE m.story_id=? AND m.character_id=? ORDER BY m.id DESC LIMIT 1000"
     ).bind(job.story_id, job.character_id).all();
-    const knownMemories = existingResult.results || [];
+    const knownMemories = (existingResult.results || []).filter(memory =>
+      memory.source_message_id == null || branchLineage.has(Number(memory.source_message_id))
+    );
     for (let index = 0; index < items.length; index++) {
       const item = items[index], content = item.content, vector = vectors[index] || null;
       const sameLayer = knownMemories.filter(memory => memory.layer === item.layer);
       if (isNearDuplicate(content, vector, sameLayer, 0.94).duplicate) continue;
       let candidate = await env.DB.prepare(
-        "SELECT id,status,accepted_memory_id FROM memory_candidates WHERE story_id=? AND character_id=? AND layer=? AND lower(trim(content))=lower(trim(?)) ORDER BY id DESC LIMIT 1"
-      ).bind(job.story_id,job.character_id,item.layer,content).first();
+        "WITH RECURSIVE lineage(id,parent_message_id,depth) AS (" +
+        " SELECT id,parent_message_id,0 FROM messages WHERE id=?" +
+        " UNION ALL SELECT parent.id,parent.parent_message_id,lineage.depth+1 FROM messages parent" +
+        " JOIN lineage ON parent.id=lineage.parent_message_id WHERE lineage.depth<5000" +
+        ") SELECT id,status,accepted_memory_id FROM memory_candidates WHERE story_id=? AND character_id=? AND layer=? " +
+        "AND lower(trim(content))=lower(trim(?)) AND (source_message_id IS NULL OR source_message_id IN (SELECT id FROM lineage)) ORDER BY id DESC LIMIT 1"
+      ).bind(job.source_message_id,job.story_id,job.character_id,item.layer,content).first();
       if (!candidate) {
         const inserted = await env.DB.prepare(
           "INSERT INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,'pending')"
@@ -473,7 +581,7 @@ async function processNextExtraction(env, conversationId = null) {
     );
     await refreshActiveSummary(env, job.story_id, job.character_id);
 
-    const neurons = Number(result?.usage?.neurons || 0);
+    const neurons = Number(result?.usage?.neurons || 0) + checkerNeurons;
     if (neurons > 0) {
       const day = new Date().toISOString().slice(0, 10);
       await env.DB.prepare(
@@ -486,7 +594,7 @@ async function processNextExtraction(env, conversationId = null) {
     return { status: "completed", extractedCount, acceptedCount, neurons, jobId: Number(job.id) };
   } catch (error) {
     await env.DB.prepare(
-      "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,last_error=?,processed_at=CURRENT_TIMESTAMP WHERE id=?"
+      "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=5 THEN 'failed' ELSE 'pending' END,last_error=?,processed_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(String(error?.message || error).slice(0, 500), job.id).run();
     return { status: "error", message: String(error?.message || error).slice(0, 180), jobId: Number(job.id) };
   }
@@ -547,21 +655,37 @@ async function commitMessage(env, x, ctx) {
   if (!externalMessageId.startsWith(session.external_session_id + ":")) fail("Message ID is not scoped to this chat", 403);
   if (content.length > 100000) fail("Message too large", 413);
   const contentHash = await sha256(content);
-  let saved = await env.DB.prepare("SELECT id,session_id,role,content_hash FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
+  const hasExplicitParent = typeof x.parentExternalMessageId === "string";
+  const parentExternalMessageId = hasExplicitParent ? clean(x.parentExternalMessageId, 512) : "";
+  let parentMessageId = null;
+  if (parentExternalMessageId === "@latest" || !hasExplicitParent) {
+    const latest = await env.DB.prepare("SELECT last_message_id FROM chub_sessions WHERE id=?").bind(sessionId).first();
+    parentMessageId = Number(latest?.last_message_id || 0) || null;
+  } else if (parentExternalMessageId) {
+    const parent = await env.DB.prepare("SELECT id FROM messages WHERE session_id=? AND external_message_id=?").bind(sessionId,parentExternalMessageId).first();
+    if (!parent) fail("Parent message is not archived yet; retry the queued transcript in order", 409);
+    parentMessageId = Number(parent.id);
+  }
+  const speakerId = clean(x.speakerId, 240);
+  let saved = await env.DB.prepare("SELECT id,session_id,role,content_hash,parent_message_id FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
   let duplicate = false;
   if (saved) {
     if (saved.session_id !== sessionId || saved.role !== role || saved.content_hash !== contentHash) fail("Message ID replayed with different content", 409);
+    if (hasExplicitParent && Number(saved.parent_message_id || 0) !== Number(parentMessageId || 0)) fail("Message ID replayed under a different branch parent", 409);
     duplicate = true;
   } else {
     try {
-      await env.DB.prepare("INSERT INTO messages(conversation_id,session_id,external_message_id,role,content,content_hash) VALUES(?,?,?,?,?,?)")
-        .bind(session.conversation_id, sessionId, externalMessageId, role, content, contentHash).run();
+      await env.DB.prepare("INSERT INTO messages(conversation_id,session_id,external_message_id,role,content,content_hash,parent_message_id,speaker_id) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(session.conversation_id, sessionId, externalMessageId, role, content, contentHash, parentMessageId, speakerId || null).run();
     } catch (e) {
-      saved = await env.DB.prepare("SELECT id,session_id,role,content_hash FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
-      if (!saved || saved.session_id !== sessionId || saved.role !== role || saved.content_hash !== contentHash) throw e;
+      saved = await env.DB.prepare("SELECT id,session_id,role,content_hash,parent_message_id FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
+      if (!saved || saved.session_id !== sessionId || saved.role !== role || saved.content_hash !== contentHash ||
+          (hasExplicitParent && Number(saved.parent_message_id || 0) !== Number(parentMessageId || 0))) throw e;
       duplicate = true;
     }
-    if (!saved) saved = await env.DB.prepare("SELECT id,session_id,role,content_hash FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
+    if (!saved) saved = await env.DB.prepare("SELECT id,session_id,role,content_hash,parent_message_id FROM messages WHERE external_message_id=?").bind(externalMessageId).first();
+    if (saved?.id) await env.DB.prepare("UPDATE chub_sessions SET last_message_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+      .bind(Number(saved.id),sessionId).run();
   }
   const messageId = Number(saved && saved.id || 0);
   if (!messageId) fail("Message archive did not return an ID", 500);
