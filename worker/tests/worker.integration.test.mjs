@@ -63,7 +63,7 @@ function makeAI() {
     }
     const transcript=String(input.messages?.[1]?.content||"");
     if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct") {
-      const marker="CLAIMS TO CHECK:\\n";
+      const marker="CLAIMS TO CHECK:\n";
       const raw=transcript.includes(marker)?transcript.split(marker)[1]:"[]";
       const claims=JSON.parse(raw);
       return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:true,reason:"evidence supports claim"}))}),usage:{neurons:2}};
@@ -254,7 +254,7 @@ test("independent fact checker rejects unsupported claims without losing transcr
     }
     if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct"){
       const user=String(input.messages?.[1]?.content||"");
-      const raw=user.split("CLAIMS TO CHECK:\\n")[1]||"[]";
+      const raw=user.split("CLAIMS TO CHECK:\n")[1]||"[]";
       const claims=JSON.parse(raw);
       return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:false,reason:"quote does not prove ownership"}))}),usage:{neurons:1}};
     }
