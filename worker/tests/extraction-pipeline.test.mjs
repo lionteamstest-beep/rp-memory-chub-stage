@@ -21,7 +21,7 @@ test("semantic extractor requires structured entities, concepts, relations and e
 
 test("independent checker receives graph facts as well as memory claims", () => {
   assert.match(worker, /evidence: item\.evidence, entities: item\.entities, concepts: item\.concepts, relations: item\.relations/);
-  assert.match(worker, /verify every supplied entity, concept and subject-predicate-object relation/);
+  assert.match(worker, /verify every supplied entity \(including aliases\), concept and subject-predicate-object relation/);
 });
 
 test("extraction timing metrics are persisted and returned to Stage", () => {
