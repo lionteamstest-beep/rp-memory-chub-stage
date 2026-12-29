@@ -45,7 +45,7 @@ type ChatState = {
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
-const STAGE_VERSION = "0.1.0-exp.20261229.12";
+const STAGE_VERSION = "0.1.0-exp.20261229.13";
 const MAX_MEMORIES = 300;
 const MAX_EVENTS = 100;
 const UPDATE_TAG = /<rp_memory_update>([\s\S]*?)<\/rp_memory_update>/i;
