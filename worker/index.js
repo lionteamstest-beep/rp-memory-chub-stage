@@ -1,11 +1,11 @@
 "use strict";
 
 import { rankMemories, isNearDuplicate, canonicalEntityKey, validGraphRelation, buildActiveSummary, tokenize } from "./memory-core.mjs";
-import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence } from "./extraction-json.mjs";
+import { parseExtractorJson, EXTRACTION_TRANSCRIPT_SQL, LEGACY_EXTRACTION_TRANSCRIPT_SQL, formatExtractionTranscript, hasExactEvidence, normalizeEvidence } from "./extraction-json.mjs";
 
 const LAYERS = new Set(["core","character","relationship","story","semantic","episodic","world_lore"]);
 const MAX_BODY = 1024 * 1024;
-const WORKER_VERSION = "0.1.0-exp.20261229.12";
+const WORKER_VERSION = "0.1.0-exp.20261229.13";
 const CHECKER_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct";
 
 function response(data, status, origin) {
@@ -417,6 +417,28 @@ async function reserveAiBudget(env) {
   return !!row;
 }
 
+async function recordExtractionMetrics(env, job, startedAt, timings, outcome, extractedCount = 0, acceptedCount = 0, error = null) {
+  const finishedAt = new Date().toISOString();
+  const createdAt = Date.parse(String(job.created_at || "").replace(" ", "T") + "Z");
+  const queueWaitMs = Number.isFinite(createdAt) ? Math.max(0, startedAt - createdAt) : 0;
+  try {
+    await env.DB.prepare(
+      "INSERT INTO memory_extraction_metrics(job_id,conversation_id,source_message_id,queued_at,started_at,finished_at,queue_wait_ms,total_ms,transcript_ms,extractor_ms,checker_ms,embedding_ms,persistence_ms,transcript_messages,extractor_calls,extracted_count,accepted_count,outcome,error) " +
+      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET " +
+      "finished_at=excluded.finished_at,queue_wait_ms=excluded.queue_wait_ms,total_ms=excluded.total_ms,transcript_ms=excluded.transcript_ms,extractor_ms=excluded.extractor_ms,checker_ms=excluded.checker_ms,embedding_ms=excluded.embedding_ms,persistence_ms=excluded.persistence_ms,transcript_messages=excluded.transcript_messages,extractor_calls=excluded.extractor_calls,extracted_count=excluded.extracted_count,accepted_count=excluded.accepted_count,outcome=excluded.outcome,error=excluded.error"
+    ).bind(
+      Number(job.id), job.conversation_id, Number(job.source_message_id), job.created_at || null,
+      new Date(startedAt).toISOString(), finishedAt, queueWaitMs, Number(timings.totalMs || 0),
+      Number(timings.transcriptMs || 0), Number(timings.extractorMs || 0), Number(timings.checkerMs || 0),
+      Number(timings.embeddingMs || 0), Number(timings.persistenceMs || 0),
+      Number(timings.transcriptMessages || 0), Number(timings.extractorCalls || 0),
+      Number(extractedCount || 0), Number(acceptedCount || 0), outcome, error ? String(error).slice(0, 500) : null
+    ).run();
+  } catch (metricError) {
+    console.warn("RP Memory extraction metrics write deferred:", String(metricError?.message || metricError));
+  }
+}
+
 async function processNextExtraction(env, conversationId = null) {
   if (!env.AI || typeof env.AI.run !== "function") return { status: "unavailable" };
   await env.DB.prepare(
@@ -425,7 +447,7 @@ async function processNextExtraction(env, conversationId = null) {
     "WHERE status='processing' AND COALESCE(processed_at,created_at) < datetime('now','-5 minutes')"
   ).run();
   const pending = await env.DB.prepare(
-    "SELECT * FROM memory_extraction_jobs WHERE status='pending' AND (processed_at IS NULL OR processed_at<=datetime('now','-1 minute')) AND (? IS NULL OR conversation_id=?) ORDER BY source_message_id DESC LIMIT 1"
+    "SELECT * FROM memory_extraction_jobs WHERE status='pending' AND (processed_at IS NULL OR processed_at<=datetime('now','-1 minute')) AND (? IS NULL OR conversation_id=?) ORDER BY created_at ASC,source_message_id ASC LIMIT 1"
   ).bind(conversationId, conversationId).first();
   if (!pending) return { status: "idle" };
   const job = await env.DB.prepare(
@@ -441,7 +463,10 @@ async function processNextExtraction(env, conversationId = null) {
     return { status: "quota_wait", jobId: Number(job.id) };
   }
 
+  const startedAt = Date.now();
+  const timings = { transcriptMs: 0, extractorMs: 0, checkerMs: 0, embeddingMs: 0, persistenceMs: 0, transcriptMessages: 0, extractorCalls: 0, totalMs: 0 };
   try {
+    const transcriptStartedAt = Date.now();
     const rows = await env.DB.prepare(
       EXTRACTION_TRANSCRIPT_SQL
     ).bind(job.source_message_id, job.conversation_id).all();
@@ -455,20 +480,36 @@ async function processNextExtraction(env, conversationId = null) {
       }
     }
     const transcript = formatExtractionTranscript(transcriptRows);
+    timings.transcriptMs = Date.now() - transcriptStartedAt;
+    timings.transcriptMessages = transcriptRows.length;
+
+    const branchLineage = await messageLineageIds(env, job.source_message_id);
+    const existingResult = await env.DB.prepare(
+      "SELECT m.id,m.layer,m.content,m.embedding_json,c.source_message_id FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id WHERE m.story_id=? AND m.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' ORDER BY m.id DESC LIMIT 1000"
+    ).bind(job.story_id, job.character_id).all();
+    const knownMemories = (existingResult.results || []).filter(memory =>
+      memory.source_message_id == null || branchLineage.has(Number(memory.source_message_id))
+    );
+    const existingMemoryContext = knownMemories.slice(0, 18)
+      .map(memory => "[" + memory.layer + "; importance " + memory.importance + "; confidence " + memory.confidence + "] " + String(memory.content || "").slice(0, 360))
+      .join("\n");
 
     const systemPrompt =
-      "You are a long-term memory curator. Extract only explicit, durable, story-relevant facts from the transcript. " +
-      "Return one valid JSON object with a memories array. Each item MUST contain: layer, content, importance, confidence, evidenceQuote, evidenceMessageId. " +
-      "evidenceQuote must be an exact contiguous quote copied from one source message, and evidenceMessageId must be that message's numeric ID shown in the transcript. " +
-      "Optional fields: entities, concepts, relations. Use at most 4 atomic facts. Keep each content concise and standalone. " +
-      "Allowed layers: core, character, relationship, story, semantic, episodic, world_lore. " +
-      "Every content claim must be directly entailed by its exact evidenceQuote. Never add an origin, cause, owner, promise, date, relationship, physical detail, or outcome absent from that quote. " +
-      "If the quote does not fully support the standalone fact, omit it. Preserve who said or knows each fact. " +
-      "Exclude greetings, filler, transient gestures, atmosphere, guesses, hypotheticals, unconfirmed claims, OOC text and real-world personal details. " +
-      "importance must be 2-5; confidence must be 0.8-1 and directly supported. If nothing durable is present, return {\"memories\":[]}. " +
-      "Output JSON only; escape quotes and newlines correctly.";
+      "You are the semantic memory extractor for a persistent roleplay system. Read the ENTIRE selected-branch transcript, not only the last message. " +
+      "Search comprehensively for durable facts, named entities, aliases, relationships, events, temporal changes, causal links, motivations explicitly stated, emotional/relationship changes, objects, locations, world rules and consequential corrections. " +
+      "Connect evidence across different messages when the combined evidence supports one claim. Resolve pronouns only when exactly one antecedent is plausible; otherwise preserve the ambiguity and do not guess. " +
+      "Treat the existing verified-memory context as orientation for deduplication and change detection, NEVER as new evidence for a claim in this turn. " +
+      "Return one compact valid JSON object with a memories array. Every memory item MUST include layer, content, importance, confidence, evidence, entities, concepts and relations. " +
+      "Use this item shape: {\"layer\":\"relationship\",\"content\":\"standalone atomic fact\",\"importance\":4,\"confidence\":0.95,\"evidence\":[{\"messageId\":123,\"quote\":\"exact contiguous source quote\",\"role\":\"supports\"}],\"entities\":[{\"name\":\"Mika\",\"type\":\"character\",\"role\":\"subject\",\"confidence\":0.95}],\"concepts\":[\"betrayal\"],\"relations\":[{\"subject\":\"Mika\",\"predicate\":\"trusts\",\"object\":\"Yuto\",\"confidence\":0.9,\"valid_from\":null,\"valid_to\":null,\"supersedes_previous\":false}]}. Use empty arrays when no supported graph data exists. " +
+      "Each evidence entry MUST cite a numeric MESSAGE_ID in the transcript and an exact contiguous quote copied verbatim from that message. Use 1-3 independent evidence entries when needed; a single direct quote is enough for a simple fact. " +
+      "The combined cited quotes must entail the complete memory claim. Never turn a player's guess, question, joke, drunken remark, hypothetical, denial, lie, or unconfirmed accusation into story canon. Attribute claims to the speaker who knows or states them. " +
+      "Do not infer that two named people are the two people in an event unless the transcript explicitly connects them. Do not infer a romantic relationship from a teasing or leading question. " +
+      "Preserve corrections and contradictions as new dated/ordered facts; do not erase older history. Put explicit relationship facts in relationship, durable identity/traits in character, events in story or episodic, concepts/causal knowledge in semantic, and setting canon in world_lore. " +
+      "For relations, use only explicitly supported subject-predicate-object triples. Include valid_from/valid_to only when a time is stated; set supersedes_previous=true only for a clear correction/change of the same relation. " +
+      "Use at most 6 high-value atomic memories. Keep each content concise, standalone and specific. importance must be 2-5; confidence 0.8-1. " +
+      "Exclude filler, transient gestures, atmospheric prose, repetitive narration, unsupported interpretations, OOC text and real-world personal details. If no durable fact is established, return {\"memories\":[]}. Output JSON only.";
     const extractorModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-    const transcriptPrompt = "Character ID: " + job.character_id + "\nRecent transcript:\n" + transcript;
+    const transcriptPrompt = "Character ID: " + job.character_id + "\nEXISTING VERIFIED MEMORY CONTEXT (not evidence):\n" + (existingMemoryContext || "(none)") + "\n\nSELECTED BRANCH TRANSCRIPT WITH EXACT MESSAGE IDS:\n" + transcript;
     const readExtractorOutput = (response) => typeof response?.response === "string"
       ? response.response
       : response?.response && typeof response.response === "object"
@@ -483,7 +524,23 @@ async function processNextExtraction(env, conversationId = null) {
       response_format: { type: "json_object" }
     });
 
-    let result = await runExtractor(systemPrompt, transcriptPrompt, 1100);
+    const readExtractorOutput = (response) => typeof response?.response === "string"
+      ? response.response
+      : response?.response && typeof response.response === "object"
+        ? JSON.stringify(response.response)
+        : typeof response?.choices?.[0]?.message?.content === "string"
+          ? response.choices[0].message.content
+          : "";
+    const runExtractor = (system, user, maxTokens) => env.AI.run(extractorModel, {
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+      max_tokens: maxTokens,
+      temperature: 0,
+      response_format: { type: "json_object" }
+    });
+
+    const extractorStartedAt = Date.now();
+    let result = await runExtractor(systemPrompt, transcriptPrompt, 1500);
+    timings.extractorCalls++;
     let output = readExtractorOutput(result);
     if (!output) throw new Error("AI extractor returned no JSON content");
     let parsed;
@@ -493,17 +550,18 @@ async function processNextExtraction(env, conversationId = null) {
       // The fallback deliberately requests fewer fields and fewer facts. This
       // prevents optional graph metadata from consuming the token budget and
       // truncating the JSON envelope again.
-      const retrySchema = JSON.stringify({ memories: [{ layer: "character", content: "one concise standalone fact", importance: 3, confidence: 0.95, evidenceQuote: "exact source quote", evidenceMessageId: 123 }] });
+      const retrySchema = JSON.stringify({ memories: [{ layer: "relationship", content: "one concise standalone fact", importance: 3, confidence: 0.95, evidence: [{ messageId: 123, quote: "exact source quote", role: "supports" }], entities: [], concepts: [], relations: [] }] });
       const retryPrompt =
-        "Extract at most 2 explicit durable facts. Return ONLY valid compact JSON in exactly this minimal shape: " +
-        retrySchema + ". Include only layer, content, importance, confidence, evidenceQuote, evidenceMessageId. No entities, concepts, relations, markdown or explanation. " +
-        "If no durable fact exists, return " + JSON.stringify({ memories: [] }) + ".\\n" + transcriptPrompt;
+        "Extract at most 2 explicit durable facts. Return ONLY valid compact JSON in exactly this shape: " +
+        retrySchema + ". Include evidence as an array of exact source quotes with messageId. Keep entities, concepts and relations as arrays (empty when unsupported). No markdown or explanation. " +
+        "Do not infer relationships or connect names to events without combined explicit evidence. If no durable fact exists, return " + JSON.stringify({ memories: [] }) + ".\n" + transcriptPrompt;
       result = await runExtractor(
-        "Return syntactically valid compact JSON only. Never add fields or truncate a string. Keep facts short.",
+        "Return syntactically valid compact JSON only. Preserve all required fields, keep quotes exact and strings short. Never truncate JSON.",
         retryPrompt,
-        800
+        1100
       );
-      output = readExtractorOutput(result);
+      timings.extractorCalls++;
+      output = readExtractorOutput(result);      output = readExtractorOutput(result);
       if (!output) throw new Error("AI extractor retry returned no JSON content");
       try {
         parsed = parseExtractorJson(output);
@@ -515,37 +573,46 @@ async function processNextExtraction(env, conversationId = null) {
         );
       }
     }
-    let items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => ({
-      ...item,
-      content: clean(item?.content, 1200),
-      importance: Math.round(Number(item?.importance)),
-      confidence: Number(item?.confidence),
-      evidenceQuote: clean(item?.evidenceQuote, 500),
-      evidenceMessageId: Number(item?.evidenceMessageId)
-    })).filter(item => {
+    timings.extractorMs = Date.now() - extractorStartedAt;
+    let items = (Array.isArray(parsed.memories) ? parsed.memories.slice(0, 6) : []).map(item => {
+      const evidence = normalizeEvidence(item);
+      return {
+        ...item,
+        content: clean(item?.content, 1200),
+        importance: Math.round(Number(item?.importance)),
+        confidence: Number(item?.confidence),
+        evidence,
+        evidenceQuote: evidence[0]?.quote || "",
+        evidenceMessageId: evidence[0]?.messageId || 0,
+        entities: Array.isArray(item?.entities) ? item.entities.slice(0, 12) : [],
+        concepts: Array.isArray(item?.concepts) ? item.concepts.slice(0, 10) : [],
+        relations: Array.isArray(item?.relations) ? item.relations.slice(0, 12) : []
+      };
+    }).filter(item => {
       if (!item || !LAYERS.has(item.layer) || item.content.length < 15 ||
         !Number.isFinite(item.importance) || item.importance < 2 || item.importance > 5 ||
         !Number.isFinite(item.confidence) || item.confidence < 0.8 || item.confidence > 1 ||
-        item.evidenceQuote.length < 12 || !Number.isSafeInteger(item.evidenceMessageId)) return false;
-      return hasExactEvidence(item, rows.results || []);
+        !item.evidence.length) return false;
+      return hasExactEvidence(item, transcriptRows);
     });
     let checkerNeurons = 0;
     if (items.length) {
       const claims = items.map((item, index) => ({
-        index, claim: item.content, evidenceQuote: item.evidenceQuote,
-        evidenceMessageId: item.evidenceMessageId
+        index, claim: item.content, evidence: item.evidence
       }));
+      const checkerStartedAt = Date.now();
       const checked = await env.AI.run(CHECKER_MODEL, {
         messages: [
           { role: "system", content:
             "You are an independent, strict fact checker for persistent roleplay memory. " +
-            "For every indexed claim, return ok=true only when the exact cited quote from the stated message directly proves the complete claim, including the correct person and tense. " +
-            "Reject inferred origins, ownership, motives, feelings, promises, dates, consequences, hypotheticals, lies, and unsupported embellishment. " +
+            "For each indexed claim, inspect ALL cited evidence entries together. Return ok=true only if every quote is exact in its stated message and the combined quotes directly entail the entire claim. " +
+            "A claim may combine facts across messages, but do not fill gaps with assumptions. Reject ambiguous pronouns, unsupported identity resolution, a player's leading question as confirmation, jokes, hypotheticals, lies, motives, feelings, dates or causal links not established by the evidence. " +
+            "Check speaker attribution and temporal consistency. If any material part is unsupported, return ok=false. " +
             "Return JSON only with this schema: " + JSON.stringify({verdicts:[{index:0,ok:true,reason:""}]}) + "."
           },
-          { role: "user", content: "SOURCE TRANSCRIPT:\\n" + transcript + "\\n\\nCLAIMS TO CHECK:\\n" + JSON.stringify(claims) }
+          { role: "user", content: "SOURCE TRANSCRIPT:\n" + transcript + "\n\nCLAIMS TO CHECK:\n" + JSON.stringify(claims) }
         ],
-        max_tokens: 1000, temperature: 0, response_format: { type: "json_object" }
+        max_tokens: 1200, temperature: 0, response_format: { type: "json_object" }
       });
       const checkerText = typeof checked?.response === "string" ? checked.response
         : checked?.response && typeof checked.response === "object" ? JSON.stringify(checked.response)
@@ -556,20 +623,17 @@ async function processNextExtraction(env, conversationId = null) {
       const byIndex = new Map(verdicts.filter(v => Number.isInteger(v?.index)).map(v => [v.index, v]));
       if (items.some((_, index) => !byIndex.has(index))) throw new Error("Independent fact checker omitted one or more claims");
       items = items.filter((item, index) => byIndex.get(index)?.ok === true);
+      timings.checkerMs = Date.now() - checkerStartedAt;
       checkerNeurons = Number(checked?.usage?.neurons || 0);
     }
-    let extractedCount = 0, acceptedCount = 0;
+    let extractedCount = 0, acceptedCount = 0;    let extractedCount = 0, acceptedCount = 0;
+    const embeddingStartedAt = Date.now();
     const vectors = await embedTexts(env, items.map(item => item.content)).catch(error => {
       console.warn("RP Memory fact embeddings unavailable:", String(error?.message || error));
       return [];
     });
-    const branchLineage = await messageLineageIds(env, job.source_message_id);
-    const existingResult = await env.DB.prepare(
-      "SELECT m.id,m.layer,m.content,m.embedding_json,c.source_message_id FROM memories m LEFT JOIN memory_candidates c ON c.id=m.source_candidate_id WHERE m.story_id=? AND m.character_id=? ORDER BY m.id DESC LIMIT 1000"
-    ).bind(job.story_id, job.character_id).all();
-    const knownMemories = (existingResult.results || []).filter(memory =>
-      memory.source_message_id == null || branchLineage.has(Number(memory.source_message_id))
-    );
+    timings.embeddingMs = Date.now() - embeddingStartedAt;
+    const persistenceStartedAt = Date.now();
     for (let index = 0; index < items.length; index++) {
       const item = items[index], content = item.content, vector = vectors[index] || null;
       const sameLayer = knownMemories.filter(memory => memory.layer === item.layer);
@@ -589,6 +653,10 @@ async function processNextExtraction(env, conversationId = null) {
         if (Number(inserted.meta?.changes || 0) > 0) extractedCount++;
         candidate = await env.DB.prepare("SELECT id,status,accepted_memory_id FROM memory_candidates WHERE id=?").bind(Number(inserted.meta?.last_row_id || 0)).first();
       }
+      for (const evidence of item.evidence) {
+        await env.DB.prepare("INSERT OR IGNORE INTO memory_candidate_evidence(candidate_id,message_id,quote,evidence_role) VALUES(?,?,?,?)")
+          .bind(Number(candidate?.id || 0), evidence.messageId, evidence.quote, evidence.role).run();
+      }
       if (candidate?.status === "pending" && item.confidence >= 0.92 && item.importance >= 3 && item.evidenceQuote.length >= 20) {
         await env.DB.prepare(
           "INSERT OR IGNORE INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(?,?,?,?,?,?,?,?)"
@@ -603,6 +671,10 @@ async function processNextExtraction(env, conversationId = null) {
       if (candidate?.status === "accepted" && candidate.accepted_memory_id) {
         const memoryId = Number(candidate.accepted_memory_id);
         acceptedCount++;
+        for (const evidence of item.evidence) {
+          await env.DB.prepare("INSERT OR IGNORE INTO memory_evidence(memory_id,message_id,quote,evidence_role) VALUES(?,?,?,?)")
+            .bind(memoryId, evidence.messageId, evidence.quote, evidence.role).run();
+        }
         if (vector?.length) await env.DB.prepare(
           "UPDATE memories SET embedding_json=?,embedding_model=?,embedded_at=CURRENT_TIMESTAMP WHERE id=?"
         ).bind(JSON.stringify(vector), "@cf/baai/bge-m3", memoryId).run();
@@ -614,6 +686,7 @@ async function processNextExtraction(env, conversationId = null) {
       console.warn("RP Memory embedding backfill deferred:", String(error?.message || error))
     );
     await refreshActiveSummary(env, job.story_id, job.character_id);
+    timings.persistenceMs = Date.now() - persistenceStartedAt;
 
     const neurons = Number(result?.usage?.neurons || 0) + checkerNeurons;
     if (neurons > 0) {
@@ -625,11 +698,15 @@ async function processNextExtraction(env, conversationId = null) {
     await env.DB.prepare(
       "UPDATE memory_extraction_jobs SET status='completed',extracted_count=?,accepted_count=?,last_error=NULL,processed_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(extractedCount, acceptedCount, job.id).run();
+    timings.totalMs = Date.now() - startedAt;
+    await recordExtractionMetrics(env, job, startedAt, timings, "completed", extractedCount, acceptedCount, null);
     return { status: "completed", extractedCount, acceptedCount, neurons, jobId: Number(job.id) };
   } catch (error) {
     await env.DB.prepare(
       "UPDATE memory_extraction_jobs SET status=CASE WHEN attempts>=5 THEN 'failed' ELSE 'pending' END,last_error=?,processed_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(String(error?.message || error).slice(0, 500), job.id).run();
+    timings.totalMs = Date.now() - startedAt;
+    await recordExtractionMetrics(env, job, startedAt, timings, "error", 0, 0, error?.message || error);
     return { status: "error", message: String(error?.message || error).slice(0, 180), jobId: Number(job.id) };
   }
 }
