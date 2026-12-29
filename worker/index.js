@@ -332,17 +332,27 @@ async function retrieveContext(env, x, ctx) {
   const memories = ranked.map(({embedding_json,...memory}) => memory);
   const tokens = tokenize(query);
   const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
-  const relations = (graphRows.results||[]).filter(relation => {
-    if (!branchMemoryIds.has(Number(relation.source_memory_id))) return false;
-    if (!visibleRelationRows.some(row => Number(row.id) === Number(relation.id))) return false;
+  const branchGraphRows = (graphRows.results||[]).filter(relation =>
+    branchMemoryIds.has(Number(relation.source_memory_id)) &&
+    visibleRelationRows.some(row => Number(row.id) === Number(relation.id))
+  );
+  const relationStatus = relation => {
+    if (supersededRelationIds.has(Number(relation.id))) return "superseded";
+    const conflict = branchGraphRows.some(other =>
+      Number(other.id) !== Number(relation.id) && other.status === "conflicted" &&
+      other.subject === relation.subject && other.predicate === relation.predicate &&
+      canonicalEntityKey(other.object_value) !== canonicalEntityKey(relation.object_value)
+    );
+    return conflict ? "conflicted" : relation.status;
+  };
+  const relations = branchGraphRows.filter(relation => {
     let witnesses=[]; try{witnesses=JSON.parse(relation.witness_ids_json||"[]");}catch{}
     if(!(witnesses.includes("*")||witnesses.includes(pov))) return false;
-    const effectiveStatus = supersededRelationIds.has(Number(relation.id)) ? "superseded" : relation.status;
-    if (!tokens.length) return effectiveStatus === "active";
+    if (!tokens.length) return relationStatus(relation) === "active";
     const haystack=tokenize(relation.subject+" "+relation.predicate+" "+relation.object_value);
     return tokens.some(token=>haystack.includes(token));
   }).slice(0,8).map(({witness_ids_json,source_memory_id,...relation})=>({
-    ...relation, status: supersededRelationIds.has(Number(relation.id)) ? "superseded" : relation.status
+    ...relation, status: relationStatus(relation)
   }));
   const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const [entityRows,conceptRows] = await Promise.all([
@@ -507,7 +517,7 @@ async function processNextExtraction(env, conversationId = null) {
             "You are an independent, strict fact checker for persistent roleplay memory. " +
             "For every indexed claim, return ok=true only when the exact cited quote from the stated message directly proves the complete claim, including the correct person and tense. " +
             "Reject inferred origins, ownership, motives, feelings, promises, dates, consequences, hypotheticals, lies, and unsupported embellishment. " +
-            "Return JSON only: {\\"verdicts\\":[{\\"index\\":0,\\"ok\\":true,\\"reason\\":\\"\\"}]}."
+            "Return JSON only with this schema: " + JSON.stringify({verdicts:[{index:0,ok:true,reason:""}]}) + "."
           },
           { role: "user", content: "SOURCE TRANSCRIPT:\\n" + transcript + "\\n\\nCLAIMS TO CHECK:\\n" + JSON.stringify(claims) }
         ],
