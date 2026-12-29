@@ -36,7 +36,7 @@ The bridge applies per-session request limits and a bootstrap limit for new sess
 - Every new chat receives independent cryptographically random story and character namespace IDs; existing IDs are preserved so older sessions are not orphaned.
 - Message IDs are qualified by stable Chub speaker IDs, content and parent IDs—not display names. Same-name bots cannot collide. The bridge verifies every archived message belongs to its authenticated chat session.
 - Extracted facts are server-scoped to the authenticated character's POV; clients cannot inject wildcard or other-character witness IDs.
-- Chat responses do not wait for Workers AI extraction. Transcript writes complete first, while extraction runs in the Worker background and failed/stale jobs remain retryable. Swipe/jump retrieval and extraction follow the selected parent chain, keeping sibling branches isolated. Swipe/jump retrieval and extraction follow the selected parent chain, so sibling branches cannot leak their events into each other.
+- Chat responses do not wait for Workers AI extraction. Transcript writes complete first, while extraction runs in the Worker background and failed/stale jobs remain retryable. Swipe/jump retrieval and extraction follow the selected parent chain, so sibling branches cannot leak their events into each other.
 
 ## Bridge deployment
 
