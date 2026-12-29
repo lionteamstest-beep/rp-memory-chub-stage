@@ -48,6 +48,8 @@ function createDatabase() {
   db.exec(schema);
   const migration=readFileSync(new URL("../migrations/0003_semantic_graph_memory.sql",import.meta.url),"utf8");
   db.exec(migration);
+  const branchMigration=readFileSync(new URL("../migrations/0004_branch_aware_transcript.sql",import.meta.url),"utf8");
+  db.exec(branchMigration);
   return db;
 }
 
@@ -57,7 +59,14 @@ function makeAI() {
       const texts=Array.isArray(input.text)?input.text:[input.text];
       return {shape:[texts.length,4],data:texts.map(embeddingFor)};
     }
-    const transcript=String(input.messages?.[1]?.content||""), replacement=transcript.includes("SECOND_FACT");
+    const transcript=String(input.messages?.[1]?.content||"");
+    if(model==="@cf/mistralai/mistral-small-3.1-24b-instruct") {
+      const marker="CLAIMS TO CHECK:\\n";
+      const raw=transcript.includes(marker)?transcript.split(marker)[1]:"[]";
+      const claims=JSON.parse(raw);
+      return {response:JSON.stringify({verdicts:claims.map(item=>({index:item.index,ok:true,reason:"evidence supports claim"}))}),usage:{neurons:2}};
+    }
+    const replacement=transcript.includes("SECOND_FACT");
     const memory=replacement ? {
       layer:"relationship",content:"Mira replaced the obsidian compass with the silver compass in Year 2.",
       importance:5,confidence:0.99,
@@ -145,6 +154,70 @@ test("Worker E2E: semantic recall, negative recall, isolation and temporal super
   sqlite.close();
 });
 
+test("branch lineage isolates swipe memories and recovers the last head after reload",async()=>{
+  const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
+  const token="g".repeat(64);
+  const opened=await call(env,"/api/chub/session/open",{
+    externalSessionId:"branch-chat",clientToken:token,storyId:"branch-story",characterId:"branch-character",
+    title:"Branch test",story:{title:"Branch test"},character:{name:"Mira"}
+  });
+  assert.equal(opened.status,201);
+  const sessionId=opened.body.id;
+  const commit=async(role,id,content,parent="@latest",speakerId="")=>{
+    const result=await call(env,"/api/chub/turn/commit",{
+      sessionId,externalMessageId:"branch-chat:"+role+":"+id,role,content,
+      parentExternalMessageId:parent,speakerId
+    },token);
+    assert.equal(result.status,200);
+    return result.body;
+  };
+  const rootUser=await commit("user","root-u","Mira enters the observatory.");
+  const rootAssistant=await commit("assistant","root-a","Mira stands beside the observatory window.","branch-chat:user:root-u","bot-root");
+  const aUser=await commit("user","a-u","Mira considers the silver key.","branch-chat:assistant:root-a");
+  const aAssistant=await commit("assistant","a-a","Mira hides the silver key beneath the west stair.","branch-chat:user:a-u","bot-same-name-A");
+  const bUser=await commit("user","b-u","Mira considers the silver key.","branch-chat:assistant:root-a");
+  const bAssistant=await commit("assistant","b-a","Mira throws the silver key into the river.","branch-chat:user:b-u","bot-same-name-B");
+
+  const conversationId=sqlite.prepare("SELECT conversation_id FROM chub_sessions WHERE id=?").get(sessionId).conversation_id;
+  const sourceA=sqlite.prepare("SELECT id FROM messages WHERE external_message_id=?").get("branch-chat:assistant:a-a").id;
+  const sourceB=sqlite.prepare("SELECT id FROM messages WHERE external_message_id=?").get("branch-chat:assistant:b-a").id;
+  for(const [content,source] of [
+    ["Mira hides the silver key beneath the west stair.",sourceA],
+    ["Mira throws the silver key into the river.",sourceB]
+  ]){
+    const candidate=sqlite.prepare("INSERT INTO memory_candidates(story_id,character_id,conversation_id,layer,content,importance,confidence,witness_ids_json,source_message_id,status) VALUES(?,?,?,?,?,?,?,?,?,'accepted')").run(
+      "branch-story","branch-character",conversationId,"episodic",content,5,0.99,JSON.stringify(["branch-character"]),source
+    );
+    sqlite.prepare("INSERT INTO memories(story_id,character_id,layer,content,importance,confidence,witness_ids_json,source_candidate_id) VALUES(?,?,?,?,?,?,?,?)").run(
+      "branch-story","branch-character","episodic",content,5,0.99,JSON.stringify(["branch-character"]),Number(candidate.lastInsertRowid)
+    );
+  }
+  const branchA=await call(env,"/api/chub/turn/context",{
+    sessionId,query:"Where is the silver key?",limit:12,branchHeadExternalMessageId:"branch-chat:assistant:a-a"
+  },token);
+  const branchB=await call(env,"/api/chub/turn/context",{
+    sessionId,query:"Where is the silver key?",limit:12,branchHeadExternalMessageId:"branch-chat:assistant:b-a"
+  },token);
+  assert.ok(branchA.body.memories.some(memory=>memory.content.includes("west stair")));
+  assert.equal(branchA.body.memories.some(memory=>memory.content.includes("river")),false);
+  assert.ok(branchB.body.memories.some(memory=>memory.content.includes("river")));
+  assert.equal(branchB.body.memories.some(memory=>memory.content.includes("west stair")),false);
+
+  // A fresh Stage with no local message-state head asks for @latest; the durable
+  // session pointer restores the most recently committed branch, not an empty chat.
+  const recovered=await call(env,"/api/chub/turn/context",{sessionId,query:"silver key",limit:12},token);
+  assert.equal(recovered.body.branchHeadExternalMessageId,"branch-chat:assistant:b-a");
+  assert.ok(recovered.body.memories.some(memory=>memory.content.includes("river")));
+  assert.equal(rootUser.duplicate,false);
+  assert.equal(rootAssistant.duplicate,false);
+  assert.equal(aAssistant.duplicate,false);
+  assert.equal(bAssistant.duplicate,false);
+  // Same display name is irrelevant: unique speaker IDs are archived independently.
+  const speakers=sqlite.prepare("SELECT DISTINCT speaker_id FROM messages WHERE role='assistant' AND speaker_id LIKE 'bot-same-name-%' ORDER BY speaker_id").all();
+  assert.deepEqual(speakers.map(row=>row.speaker_id),["bot-same-name-A","bot-same-name-B"]);
+  sqlite.close();
+});
+
 test("context retrieval never waits for a slow background extraction",async()=>{
   const sqlite=createDatabase();
   let finishExtractor;
@@ -208,7 +281,7 @@ test("session resume preserves transcript and long-term recall after refresh",as
 test("daily extraction quota defers work without losing jobs or blocking retrieval",async()=>{
   const sqlite=createDatabase(),env={DB:new D1Database(sqlite),AI:makeAI()};
   const token="e".repeat(64),day=new Date().toISOString().slice(0,10);
-  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,90,9000,0);
+  sqlite.prepare("INSERT INTO ai_usage_daily(day,requests,reserved_neurons,actual_neurons) VALUES(?,?,?,?)").run(day,25,7500,0);
   const opened=await call(env,"/api/chub/session/open",{externalSessionId:"quota-chat",clientToken:token,storyId:"quota-story",characterId:"quota-character",title:"Quota test",story:{title:"Quota test"},character:{name:"Mira"}});
   const sessionId=opened.body.id;
   await call(env,"/api/chub/turn/commit",{sessionId,externalMessageId:"quota-chat:user:1",role:"user",content:"Mira permanently owns a silver compass."},token);
