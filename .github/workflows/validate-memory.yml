@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/rp-memory-deep-semantic-2026-12-29
+  pull_request:
   workflow_dispatch:
 
 permissions:
