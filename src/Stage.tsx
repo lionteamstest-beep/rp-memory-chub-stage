@@ -35,7 +35,12 @@ type RPState = {
 
 type Config = { memoryLimit?: number; contextLimit?: number; showStatus?: boolean; remoteMemoryUrl?: string; remoteMemoryToken?: string };
 type InitState = { initializedAt: string; worldName: string; bridgeSessionId?: string; remoteAccessToken?: string; remoteStoryId?: string; remoteCharacterId?: string };
-type ChatState = { note?: string };
+type ChatState = {
+  note?: string;
+  // Chat State is shared across swipes and is a second durable copy of the
+  // remote identity; Message State remains branch-specific.
+  identity?: { bridgeSessionId?: string; remoteAccessToken?: string; remoteStoryId?: string; remoteCharacterId?: string };
+};
 type MessageState = RPState;
 
 const LAYERS: Layer[] = ["core", "character", "relationship", "story", "semantic", "episodic", "world_lore"];
@@ -267,6 +272,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   private characters: Record<string, any>;
   private config: Config;
   private initial: InitState | null;
+  private chatState: ChatState;
   private lastUserMessage: Message | null = null;
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
@@ -279,15 +285,23 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
     this.characters = data.characters || {};
     this.config = data.config || {};
     this.initial = data.initState || null;
+    this.chatState = clone(data.chatState || {});
   }
 
   private ensureChatIdentity(): void {
+    const shared = this.chatState.identity || {};
     const init = this.initial || { initializedAt: new Date().toISOString(), worldName: this.state.world.name };
-    if (!init.bridgeSessionId) init.bridgeSessionId = this.state.bridgeSessionId || "chub_" + cryptoId();
-    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = this.state.remoteAccessToken || secureSessionToken();
-    if (!init.remoteStoryId) init.remoteStoryId = this.state.remoteStoryId || "chub_story_" + cryptoId();
-    if (!init.remoteCharacterId) init.remoteCharacterId = this.state.remoteCharacterId || "chub_char_" + cryptoId();
+    if (!init.bridgeSessionId) init.bridgeSessionId = shared.bridgeSessionId || this.state.bridgeSessionId || "chub_" + cryptoId();
+    if (!init.remoteAccessToken || !/^[a-f0-9]{64}$/i.test(init.remoteAccessToken)) init.remoteAccessToken = shared.remoteAccessToken || this.state.remoteAccessToken || secureSessionToken();
+    if (!init.remoteStoryId) init.remoteStoryId = shared.remoteStoryId || this.state.remoteStoryId || "chub_story_" + cryptoId();
+    if (!init.remoteCharacterId) init.remoteCharacterId = shared.remoteCharacterId || this.state.remoteCharacterId || "chub_char_" + cryptoId();
     this.initial = init;
+    this.chatState.identity = {
+      bridgeSessionId: init.bridgeSessionId,
+      remoteAccessToken: init.remoteAccessToken,
+      remoteStoryId: init.remoteStoryId,
+      remoteCharacterId: init.remoteCharacterId
+    };
     this.state.bridgeSessionId = init.bridgeSessionId;
     this.state.remoteAccessToken = init.remoteAccessToken;
     this.state.remoteStoryId = init.remoteStoryId;
@@ -297,7 +311,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   async load(): Promise<Partial<LoadResponse<InitState, ChatState, MessageState>>> {
     // Initialization State is persisted once per chat, across reloads and branches.
     this.ensureChatIdentity();
-    return { success: true, error: null, initState: this.initial!, chatState: null, messageState: this.state };
+    return { success: true, error: null, initState: this.initial!, chatState: this.chatState, messageState: this.state };
   }
 
   async setState(state: MessageState): Promise<void> {
@@ -544,7 +558,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
         + "; pending rules: " + this.state.pendingRules.length
         + "; server: " + (this.state.remoteStatus || "not tested yet") + ".";
     }
-    return { stageDirections: directions, messageState: this.state, modifiedMessage, systemMessage, chatState: null, error: null };
+    return { stageDirections: directions, messageState: this.state, modifiedMessage, systemMessage, chatState: this.chatState, error: null };
   }
 
   async afterResponse(botMessage: Message): Promise<Partial<StageResponse<ChatState, MessageState>>> {
@@ -572,7 +586,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
       messageState: this.state,
       modifiedMessage: parsed.update ? parsed.clean : null,
       systemMessage: null,
-      chatState: null,
+      chatState: this.chatState,
       error: null
     };
   }
