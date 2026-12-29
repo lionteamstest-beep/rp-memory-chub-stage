@@ -132,6 +132,8 @@ async function embedNextUnembeddedMemories(env, limit = 8) {
 }
 async function entityId(env, storyId, characterId, name, type) {
   const display = clean(name, 240), canonical = canonicalEntityKey(display); if (!canonical) return null;
+  const alias = await env.DB.prepare("SELECT entity_id FROM memory_entity_aliases WHERE story_id=? AND character_id=? AND canonical_alias=?").bind(storyId,characterId,canonical).first();
+  if (alias?.entity_id) return Number(alias.entity_id);
   await env.DB.prepare("INSERT OR IGNORE INTO memory_entities(story_id,character_id,canonical_name,display_name,entity_type) VALUES(?,?,?,?,?)").bind(storyId, characterId, canonical, display, clean(type,60) || "unknown").run();
   const row = await env.DB.prepare("SELECT id FROM memory_entities WHERE story_id=? AND character_id=? AND canonical_name=?").bind(storyId, characterId, canonical).first();
   return row ? Number(row.id) : null;
@@ -170,6 +172,12 @@ async function persistGraphFacts(env, scope, memoryId, sourceMessageId, item) {
     const id = await entityId(env, scope.storyId, scope.characterId, entity.name, entity.type); if (!id) continue;
     entityIds.set(canonicalEntityKey(entity.name), id);
     await env.DB.prepare("INSERT OR IGNORE INTO memory_entity_links(memory_id,entity_id,role,confidence,source_message_id,witness_ids_json) VALUES(?,?,?,?,?,?)").bind(memoryId,id,clean(entity.role,60)||"mentioned",clamp(entity.confidence,0,1,0.85),sourceMessageId,witnesses).run();
+    for (const aliasName of (Array.isArray(entity.aliases) ? entity.aliases.slice(0, 8) : [])) {
+      const aliasDisplay = clean(aliasName, 180), aliasCanonical = canonicalEntityKey(aliasDisplay);
+      if (!aliasCanonical || aliasCanonical === canonicalEntityKey(entity.name)) continue;
+      await env.DB.prepare("INSERT OR IGNORE INTO memory_entity_aliases(story_id,character_id,entity_id,canonical_alias,display_alias,confidence,source_message_id) VALUES(?,?,?,?,?,?,?)")
+        .bind(scope.storyId,scope.characterId,id,aliasCanonical,aliasDisplay,clamp(entity.confidence,0,1,0.85),sourceMessageId).run();
+    }
   }
   for (const concept of (Array.isArray(item.concepts) ? item.concepts.slice(0,10) : [])) {
     const display=clean(concept,180), canonical=canonicalEntityKey(display); if(!canonical) continue;
@@ -349,6 +357,13 @@ async function retrieveContext(env, x, ctx) {
     ? await env.DB.prepare("SELECT DISTINCT entity_id FROM memory_entity_links WHERE memory_id IN (" + selectedMemoryIdList.map(() => "?").join(",") + ")").bind(...selectedMemoryIdList).all()
     : { results: [] };
   const graphSeedEntityIds = new Set((seedEntityRows.results || []).map(row => Number(row.entity_id)));
+  const aliasRows = await env.DB.prepare("SELECT entity_id,canonical_alias FROM memory_entity_aliases WHERE story_id=? AND character_id=? LIMIT 300").bind(session.story_id,session.character_id).all();
+  const normalizedQuery = canonicalEntityKey(query);
+  for (const alias of (aliasRows.results || [])) {
+    if (alias.canonical_alias && String(alias.canonical_alias).length >= 3 && normalizedQuery.includes(String(alias.canonical_alias))) {
+      graphSeedEntityIds.add(Number(alias.entity_id));
+    }
+  }
   const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.subject_entity_id,r.object_entity_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject,o.display_name AS object_entity_name FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id LEFT JOIN memory_entities o ON o.id=r.object_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
   const branchGraphRows = (graphRows.results||[]).filter(relation =>
     branchMemoryIds.has(Number(relation.source_memory_id)) &&
@@ -507,7 +522,7 @@ async function processNextExtraction(env, conversationId = null) {
       "Search comprehensively for durable facts, named entities, aliases, relationships, events, temporal changes, causal links, motivations explicitly stated, emotional/relationship changes, objects, locations, world rules and consequential corrections. " +
       "Connect evidence across different messages when the combined evidence supports one claim. Resolve pronouns only when exactly one antecedent is plausible; otherwise preserve the ambiguity and do not guess. " +
       "Treat the existing verified-memory context as orientation for deduplication and change detection, NEVER as new evidence for a claim in this turn. " +
-      "Return one compact valid JSON object with a memories array. Every memory item MUST include layer, content, importance, confidence, evidence, entities, concepts and relations. " +
+      "Return one compact valid JSON object with a memories array. Every memory item MUST include layer, content, importance, confidence, evidence, entities, concepts and relations. Entity objects may include aliases only when the transcript explicitly establishes that two names refer to the same person or object; never treat pronouns or common words as stable aliases. " +
       "Use this item shape: {\"layer\":\"relationship\",\"content\":\"standalone atomic fact\",\"importance\":4,\"confidence\":0.95,\"evidence\":[{\"messageId\":123,\"quote\":\"exact contiguous source quote\",\"role\":\"supports\"}],\"entities\":[{\"name\":\"Mika\",\"type\":\"character\",\"role\":\"subject\",\"confidence\":0.95}],\"concepts\":[\"betrayal\"],\"relations\":[{\"subject\":\"Mika\",\"predicate\":\"trusts\",\"object\":\"Yuto\",\"confidence\":0.9,\"valid_from\":null,\"valid_to\":null,\"supersedes_previous\":false}]}. Use empty arrays when no supported graph data exists. " +
       "Each evidence entry MUST cite a numeric MESSAGE_ID in the transcript and an exact contiguous quote copied verbatim from that message. Use 1-3 independent evidence entries when needed; a single direct quote is enough for a simple fact. " +
       "The combined cited quotes must entail the complete memory claim. Never turn a player's guess, question, joke, drunken remark, hypothetical, denial, lie, or unconfirmed accusation into story canon. Attribute claims to the speaker who knows or states them. " +
