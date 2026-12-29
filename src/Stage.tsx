@@ -67,6 +67,27 @@ function initialState(worldName = "Untitled World"): RPState {
     remoteExtractionStatus: "Waiting for the first archived assistant turn",
   };
 }
+function normalizeState(value: any, worldName = "Untitled World"): RPState {
+  const base = initialState(worldName);
+  const source = value && typeof value === "object" ? value : {};
+  const world = source.world && typeof source.world === "object" ? source.world : {};
+  const metrics = source.remoteExtractionMetrics && typeof source.remoteExtractionMetrics === "object"
+    ? source.remoteExtractionMetrics : undefined;
+  return {
+    ...base,
+    ...source,
+    schemaVersion: 1,
+    world: { ...base.world, ...world },
+    characters: source.characters && typeof source.characters === "object" && !Array.isArray(source.characters) ? source.characters : {},
+    memories: Array.isArray(source.memories) ? source.memories : [],
+    rules: Array.isArray(source.rules) ? source.rules : [],
+    pendingRules: Array.isArray(source.pendingRules) ? source.pendingRules : [],
+    ruleMatches: source.ruleMatches && typeof source.ruleMatches === "object" && !Array.isArray(source.ruleMatches) ? source.ruleMatches : {},
+    events: Array.isArray(source.events) ? source.events : [],
+    archiveQueue: Array.isArray(source.archiveQueue) ? source.archiveQueue : [],
+    remoteExtractionMetrics: metrics
+  };
+}
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 function safePath(path: string): boolean {
   const parts = String(path || "").split(".");
@@ -278,7 +299,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
 
   constructor(data: InitialData<InitState, ChatState, MessageState, Config>) {
     super(data);
-    this.state = clone(data.messageState || initialState(data.initState?.worldName || "Untitled World"));
+    this.state = normalizeState(data.messageState, data.initState?.worldName || "Untitled World");
     // Clear the obsolete pre-self-configuring token error persisted by older Stage builds.
     if (this.state.remoteStatus === "CONFIG MISSING: private access token") {
       this.state.remoteStatus = "Not tested yet · send a message";
@@ -316,7 +337,7 @@ export class Stage extends StageBase<InitState, ChatState, MessageState, Config>
   }
 
   async setState(state: MessageState): Promise<void> {
-    if (state && state.schemaVersion === 1) this.state = clone(state);
+    if (state && state.schemaVersion === 1) this.state = normalizeState(state, this.state.world?.name || "Untitled World");
     this.ensureChatIdentity();
   }
 
