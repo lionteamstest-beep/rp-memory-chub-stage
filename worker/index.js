@@ -353,7 +353,16 @@ async function retrieveContext(env, x, ctx) {
     let witnesses=[]; try { witnesses=JSON.parse(memory.witness_ids_json||"[]"); } catch {}
     return (witnesses.includes("*") || witnesses.includes(pov)) && !fullySuperseded.has(Number(memory.id));
   });
-  const ranked = rankMemories(query, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
+  const aliasRows = await env.DB.prepare("SELECT a.entity_id,a.canonical_alias,e.display_name FROM memory_entity_aliases a JOIN memory_entities e ON e.id=a.entity_id WHERE a.story_id=? AND a.character_id=? LIMIT 300").bind(session.story_id,session.character_id).all();
+  const normalizedQuery = canonicalEntityKey(query);
+  const matchedAliases = (aliasRows.results || []).filter(alias =>
+    alias.canonical_alias && String(alias.canonical_alias).length >= 3 && normalizedQuery.includes(String(alias.canonical_alias))
+  );
+  const aliasEntityNames = Array.from(new Set(matchedAliases.map(alias => String(alias.display_name || "")).filter(Boolean)));
+  // Add canonical entity names to the lexical query so a user can retrieve the
+  // same memory by an explicitly stored alias, even without vector similarity.
+  const retrievalQuery = aliasEntityNames.length ? query + " " + aliasEntityNames.join(" ") : query;
+  const ranked = rankMemories(retrievalQuery, visible, queryVector, Math.round(clamp(x.limit,1,20,12)));
   const memories = ranked.map(({embedding_json,...memory}) => memory);
   const selectedMemoryIds = new Set(memories.map(memory => Number(memory.id)));
   const selectedMemoryIdList = Array.from(selectedMemoryIds);
@@ -361,13 +370,7 @@ async function retrieveContext(env, x, ctx) {
     ? await env.DB.prepare("SELECT DISTINCT entity_id FROM memory_entity_links WHERE memory_id IN (" + selectedMemoryIdList.map(() => "?").join(",") + ")").bind(...selectedMemoryIdList).all()
     : { results: [] };
   const graphSeedEntityIds = new Set((seedEntityRows.results || []).map(row => Number(row.entity_id)));
-  const aliasRows = await env.DB.prepare("SELECT entity_id,canonical_alias FROM memory_entity_aliases WHERE story_id=? AND character_id=? LIMIT 300").bind(session.story_id,session.character_id).all();
-  const normalizedQuery = canonicalEntityKey(query);
-  for (const alias of (aliasRows.results || [])) {
-    if (alias.canonical_alias && String(alias.canonical_alias).length >= 3 && normalizedQuery.includes(String(alias.canonical_alias))) {
-      graphSeedEntityIds.add(Number(alias.entity_id));
-    }
-  }
+  for (const alias of matchedAliases) graphSeedEntityIds.add(Number(alias.entity_id));
   const graphRows = await env.DB.prepare("SELECT r.id,r.source_memory_id,r.subject_entity_id,r.object_entity_id,r.predicate,r.object_value,r.valid_from,r.valid_to,r.status,r.confidence,r.witness_ids_json,s.display_name AS subject,o.display_name AS object_entity_name FROM memory_relations r JOIN memory_entities s ON s.id=r.subject_entity_id LEFT JOIN memory_entities o ON o.id=r.object_entity_id JOIN memories m ON m.id=r.source_memory_id WHERE r.story_id=? AND r.character_id=? AND m.content NOT LIKE 'TEST-ONLY MEMORY:%' AND r.status IN ('active','conflicted','superseded') ORDER BY r.confidence DESC,r.id DESC LIMIT 200").bind(session.story_id,session.character_id).all();
   const branchGraphRows = (graphRows.results||[]).filter(relation =>
     branchMemoryIds.has(Number(relation.source_memory_id)) &&
